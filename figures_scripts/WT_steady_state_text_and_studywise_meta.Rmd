@@ -670,7 +670,8 @@ build_cluster_state_profile <- function(cluster_name) {
     tibble(
       sample_id = sid,
       position_bp = seq(-profile_window_bp, profile_window_bp, length.out = ncol(mat)),
-      mean_signal = colMeans(log2(mat_norm + 1), na.rm = TRUE)
+      sample_mean_signal = colMeans(log2(mat_norm + 1), na.rm = TRUE),
+      sample_mean_signal_linear = colMeans(mat_norm, na.rm = TRUE)
     )
   }) %>%
     left_join(st %>% select(sample_id, state, study_accession, dataset_label, source_type), by = "sample_id")
@@ -678,23 +679,37 @@ build_cluster_state_profile <- function(cluster_name) {
   profile_state <- sample_profiles %>%
     group_by(state, source_type, position_bp) %>%
     summarise(
-      mean_signal = mean(mean_signal, na.rm = TRUE),
-      q25 = quantile(mean_signal, 0.25, na.rm = TRUE),
-      q75 = quantile(mean_signal, 0.75, na.rm = TRUE),
+      mean_signal = mean(sample_mean_signal, na.rm = TRUE),
       n_samples = dplyr::n_distinct(sample_id),
+      sd_signal = sd(sample_mean_signal, na.rm = TRUE),
+      se_signal = sd_signal / sqrt(pmax(n_samples, 1)),
+      ci_mult = dplyr::if_else(n_samples > 1, qt(0.975, df = pmax(n_samples - 1, 1)), NA_real_),
+      ci_low = dplyr::if_else(
+        n_samples > 1,
+        mean_signal - ci_mult * se_signal,
+        mean_signal
+      ),
+      ci_high = dplyr::if_else(
+        n_samples > 1,
+        mean_signal + ci_mult * se_signal,
+        mean_signal
+      ),
       .groups = "drop"
     ) %>%
     mutate(cluster = cluster_name)
 
-  # Per-sample cluster-level summaries for statistics.
+  # Per-sample summaries: keep the whole-profile mean for reference,
+  # but inferential statistics are based only on the center micropeak window.
   sample_level <- sample_profiles %>%
     group_by(sample_id, state, study_accession, dataset_label, source_type) %>%
     summarise(
-      cluster_mean_signal = mean(mean_signal, na.rm = TRUE),
-      center_mean_signal = mean(mean_signal[abs(position_bp) <= half_width_bp], na.rm = TRUE),
+      profile_mean_signal = mean(sample_mean_signal, na.rm = TRUE),
+      micropeak_mean_signal = mean(sample_mean_signal[abs(position_bp) <= half_width_bp], na.rm = TRUE),
+      profile_mean_signal_linear = mean(sample_mean_signal_linear, na.rm = TRUE),
+      micropeak_mean_signal_linear = mean(sample_mean_signal_linear[abs(position_bp) <= half_width_bp], na.rm = TRUE),
       .groups = "drop"
     ) %>%
-    mutate(cluster = cluster_name)
+    mutate(cluster = cluster_name, micropeak_half_width_bp = half_width_bp)
 
   list(profile = profile_state, sample = sample_level)
 }
@@ -714,31 +729,34 @@ cov_steady_stats_sample <- cov_steady_sample %>%
 kw_stats <- cov_steady_stats_sample %>%
   group_by(cluster) %>%
   group_modify(~{
-    d <- .x %>% filter(is.finite(cluster_mean_signal), !is.na(state))
+    d <- .x %>% filter(is.finite(micropeak_mean_signal), !is.na(state))
     if (nrow(d) < 3 || dplyr::n_distinct(d$state) < 2) {
       return(tibble(kw_p = NA_real_, kw_stat = NA_real_, n = nrow(d)))
     }
-    kt <- kruskal.test(cluster_mean_signal ~ state, data = d)
+    kt <- kruskal.test(micropeak_mean_signal ~ state, data = d)
     tibble(kw_p = as.numeric(kt$p.value), kw_stat = as.numeric(kt$statistic), n = nrow(d))
   }) %>%
   ungroup() %>%
-  mutate(kw_p_adj_bh = p.adjust(kw_p, method = "BH"))
+  mutate(
+    kw_p_adj_bh = p.adjust(kw_p, method = "BH"),
+    stat_window = paste0("center_±", half_width_bp, "bp")
+  )
 
-# Pairwise Wilcoxon and % differences of per-state means.
+# Pairwise Wilcoxon and micropeak-centered % / fold changes.
 state_means <- cov_steady_stats_sample %>%
   group_by(cluster, state) %>%
-  summarise(mean_signal = mean(cluster_mean_signal, na.rm = TRUE), .groups = "drop")
+  summarise(mean_signal = mean(micropeak_mean_signal, na.rm = TRUE), .groups = "drop")
 
 pairwise_stats <- cov_steady_stats_sample %>%
   group_by(cluster) %>%
   group_modify(~{
-    d <- .x %>% filter(is.finite(cluster_mean_signal), !is.na(state))
+    d <- .x %>% filter(is.finite(micropeak_mean_signal), !is.na(state))
     st <- sort(unique(as.character(d$state)))
     if (length(st) < 2) return(tibble())
     cmb <- combn(st, 2, simplify = FALSE)
     bind_rows(lapply(cmb, function(cc) {
-      x <- d$cluster_mean_signal[d$state == cc[1]]
-      y <- d$cluster_mean_signal[d$state == cc[2]]
+      x <- d$micropeak_mean_signal[d$state == cc[1]]
+      y <- d$micropeak_mean_signal[d$state == cc[2]]
       wt <- suppressWarnings(wilcox.test(x, y, exact = FALSE))
       tibble(group1 = cc[1], group2 = cc[2], p = as.numeric(wt$p.value))
     }))
@@ -749,32 +767,60 @@ pairwise_stats <- cov_steady_stats_sample %>%
   left_join(state_means %>% dplyr::rename(group2 = state, mean2 = mean_signal), by = c("cluster", "group2")) %>%
   mutate(
     pct_diff_group1_vs_group2 = 100 * (mean1 - mean2) / pmax(abs(mean2), 1e-9),
+    fold_change_group1_vs_group2 = (mean1 + 1e-9) / (mean2 + 1e-9),
+    log2_fold_change_group1_vs_group2 = log2((mean1 + 1e-9) / (mean2 + 1e-9)),
     higher_state = ifelse(mean1 >= mean2, group1, group2),
-    significant = p_adj_bh < fdr_cutoff
+    significant = p_adj_bh < fdr_cutoff,
+    stat_window = paste0("center_±", half_width_bp, "bp")
   )
 
 readr::write_csv(kw_stats, file.path(OUT_STEADY_COV, "steady_state_covprofiles_C2C3C4_kw_stats.csv"))
 readr::write_csv(pairwise_stats, file.path(OUT_STEADY_COV, "steady_state_covprofiles_C2C3C4_pairwise_stats_pctdiff.csv"))
 
-y_lim_max <- max(cov_steady$q75, na.rm = TRUE) * 1.05
+state_means_linear <- cov_steady_stats_sample %>%
+  group_by(cluster, state) %>%
+  summarise(mean_signal_linear = mean(micropeak_mean_signal_linear, na.rm = TRUE), .groups = "drop")
+
+pairwise_stats_linear <- cov_steady_stats_sample %>%
+  group_by(cluster) %>%
+  group_modify(~{
+    d <- .x %>% filter(is.finite(micropeak_mean_signal_linear), !is.na(state))
+    st <- sort(unique(as.character(d$state)))
+    if (length(st) < 2) return(tibble())
+    cmb <- combn(st, 2, simplify = FALSE)
+    bind_rows(lapply(cmb, function(cc) {
+      x <- d$micropeak_mean_signal_linear[d$state == cc[1]]
+      y <- d$micropeak_mean_signal_linear[d$state == cc[2]]
+      wt <- suppressWarnings(wilcox.test(x, y, exact = FALSE))
+      tibble(group1 = cc[1], group2 = cc[2], p = as.numeric(wt$p.value))
+    }))
+  }) %>%
+  ungroup() %>%
+  mutate(p_adj_bh = p.adjust(p, method = "BH")) %>%
+  left_join(state_means_linear %>% dplyr::rename(group1 = state, mean1_linear = mean_signal_linear), by = c("cluster", "group1")) %>%
+  left_join(state_means_linear %>% dplyr::rename(group2 = state, mean2_linear = mean_signal_linear), by = c("cluster", "group2")) %>%
+  mutate(
+    pct_diff_group1_vs_group2_linear = 100 * (mean1_linear - mean2_linear) / pmax(abs(mean2_linear), 1e-9),
+    fold_change_group1_vs_group2_linear = (mean1_linear + 1e-9) / (mean2_linear + 1e-9),
+    log2_fold_change_group1_vs_group2_linear = log2((mean1_linear + 1e-9) / (mean2_linear + 1e-9)),
+    higher_state_linear = ifelse(mean1_linear >= mean2_linear, group1, group2),
+    significant = p_adj_bh < fdr_cutoff,
+    stat_window = paste0("center_±", half_width_bp, "bp")
+  )
+
+readr::write_csv(pairwise_stats_linear, file.path(OUT_STEADY_COV, "steady_state_covprofiles_C2C3C4_pairwise_stats_linear_micropeak.csv"))
+
+y_lim_max <- max(cov_steady$ci_high, na.rm = TRUE) * 1.05
 y_lim_max <- ifelse(is.finite(y_lim_max) && y_lim_max > 0, y_lim_max, 1)
 
 kw_ann <- kw_stats %>%
   mutate(
     position_bp = -0.96 * profile_window_bp,
     mean_signal = 0.97 * y_lim_max,
-    label = paste0("KW p(BH)=", formatC(kw_p_adj_bh, format = "e", digits = 2))
+    label = paste0("Micropeak KW p(BH)=", formatC(kw_p_adj_bh, format = "e", digits = 2))
   )
 
 p_cov <- ggplot(cov_steady, aes(position_bp, mean_signal, color = state, fill = state)) +
-  geom_ribbon(
-    data = cov_steady %>% filter(source_type == "steady_state"),
-    aes(ymin = q25, ymax = q75),
-    alpha = 0.12,
-    linewidth = 0,
-    show.legend = FALSE
-  ) +
-  geom_line(aes(linetype = source_type), linewidth = 0.90) +
   geom_rect(
     data = tibble(cluster = c("C2", "C3", "C4"), xmin = -half_width_bp, xmax = half_width_bp, ymin = -Inf, ymax = Inf),
     aes(xmin = xmin, xmax = xmax, ymin = ymin, ymax = ymax),
@@ -782,6 +828,14 @@ p_cov <- ggplot(cov_steady, aes(position_bp, mean_signal, color = state, fill = 
     fill = "#F4D03F35",
     color = NA
   ) +
+  geom_ribbon(
+    data = cov_steady %>% filter(source_type == "steady_state"),
+    aes(ymin = ci_low, ymax = ci_high),
+    alpha = 0.20,
+    linewidth = 0,
+    show.legend = FALSE
+  ) +
+  geom_line(aes(linetype = source_type), linewidth = 1.0) +
   geom_vline(xintercept = 0, linetype = "dashed", linewidth = 0.35, color = "grey30") +
   geom_text(
     data = kw_ann,
@@ -798,7 +852,10 @@ p_cov <- ggplot(cov_steady, aes(position_bp, mean_signal, color = state, fill = 
   theme_pub() +
   labs(
     title = "Steady-state WT coverage profiles around epiblast marker peaks",
-    subtitle = "Cluster-specific profiles (C2/C3/C4), ±2 kb around peak center | matching Sendra epiblast reference added per cluster | yellow band = peak window",
+    subtitle = paste0(
+      "Cluster-specific profiles (C2/C3/C4), ±2 kb around peak center | faint ribbon = 95% CI of the mean profile | ",
+      "all inferential statistics use only the yellow center micropeak window (±", half_width_bp, " bp)"
+    ),
     x = "Position from peak center (bp)",
     y = "Mean log2(signal + 1)",
     color = "State",
@@ -813,19 +870,17 @@ ggsave(file.path(OUT_STEADY_COV, "steady_state_covprofiles_C2C3C4.svg"), p_cov, 
 cov_steady_stem_only <- cov_steady %>%
   filter(source_type == "steady_state")
 
-y_lim_max_stem <- max(cov_steady_stem_only$q75, na.rm = TRUE) * 1.05
+y_lim_max_stem <- max(cov_steady_stem_only$ci_high, na.rm = TRUE) * 1.05
 y_lim_max_stem <- ifelse(is.finite(y_lim_max_stem) && y_lim_max_stem > 0, y_lim_max_stem, 1)
 
 kw_ann_stem <- kw_stats %>%
   mutate(
     position_bp = -0.96 * profile_window_bp,
     mean_signal = 0.97 * y_lim_max_stem,
-    label = paste0("KW p(BH)=", formatC(kw_p_adj_bh, format = "e", digits = 2))
+    label = paste0("Micropeak KW p(BH)=", formatC(kw_p_adj_bh, format = "e", digits = 2))
   )
 
 p_cov_stem_only <- ggplot(cov_steady_stem_only, aes(position_bp, mean_signal, color = state, fill = state)) +
-  geom_ribbon(aes(ymin = q25, ymax = q75), alpha = 0.12, linewidth = 0, show.legend = FALSE) +
-  geom_line(linewidth = 0.90) +
   geom_rect(
     data = tibble(cluster = c("C2", "C3", "C4"), xmin = -half_width_bp, xmax = half_width_bp, ymin = -Inf, ymax = Inf),
     aes(xmin = xmin, xmax = xmax, ymin = ymin, ymax = ymax),
@@ -833,6 +888,8 @@ p_cov_stem_only <- ggplot(cov_steady_stem_only, aes(position_bp, mean_signal, co
     fill = "#F4D03F35",
     color = NA
   ) +
+  geom_ribbon(aes(ymin = ci_low, ymax = ci_high), alpha = 0.20, linewidth = 0, show.legend = FALSE) +
+  geom_line(linewidth = 1.0) +
   geom_vline(xintercept = 0, linetype = "dashed", linewidth = 0.35, color = "grey30") +
   geom_text(
     data = kw_ann_stem,
@@ -848,7 +905,10 @@ p_cov_stem_only <- ggplot(cov_steady_stem_only, aes(position_bp, mean_signal, co
   theme_pub() +
   labs(
     title = "Steady-state WT coverage profiles around epiblast marker peaks",
-    subtitle = "Stem-cell states only (ESC/EpiLC/EpiSC), ±2 kb around peak center | yellow band = peak window",
+    subtitle = paste0(
+      "Stem-cell states only (ESC/EpiLC/EpiSC), ±2 kb around peak center | faint ribbon = 95% CI | ",
+      "statistics use only the yellow center micropeak window (±", half_width_bp, " bp)"
+    ),
     x = "Position from peak center (bp)",
     y = "Mean log2(signal + 1)",
     color = "State"
@@ -870,7 +930,7 @@ study_levels <- unique(as.character(swarm_df$study_accession))
 study_pal <- setNames(scales::hue_pal(l = 55, c = 100)(length(study_levels)), study_levels)
 if ("Sendra_epiblast" %in% names(study_pal)) study_pal["Sendra_epiblast"] <- "#111111"
 
-p_cov_swarm <- ggplot(swarm_df, aes(display_state, center_mean_signal, color = study_accession, label = dataset_label)) +
+p_cov_swarm <- ggplot(swarm_df, aes(display_state, micropeak_mean_signal, color = study_accession, label = dataset_label)) +
   ggbeeswarm::geom_quasirandom(width = 0.18, alpha = 0.92, size = 1.9) +
   stat_summary(
     fun = mean,
@@ -904,9 +964,13 @@ p_cov_swarm <- ggplot(swarm_df, aes(display_state, center_mean_signal, color = s
   ) +
   labs(
     title = "Steady-state marker-peak center signal by dataset and study accession",
-    subtitle = "Each point is one BigWig; colored by study accession; labels show dataset IDs; black line = mean, grey line = IQR",
+    subtitle = paste0(
+      "Each point is one BigWig; values are computed only in the yellow center micropeak window (±",
+      half_width_bp,
+      " bp); colored by study accession; labels show dataset IDs; black line = mean, grey line = IQR"
+    ),
     x = NULL,
-    y = "Center-window mean log2(signal + 1)",
+    y = "Micropeak-window mean log2(signal + 1)",
     color = "Study accession"
   )
 
@@ -917,6 +981,7 @@ ggsave(file.path(OUT_STEADY_COV, "steady_state_covprofiles_C2C3C4_swarm_by_study
 
 kw_stats
 pairwise_stats
+pairwise_stats_linear
 ```
 
 ## 9. Study-Wise Design Inference from Titles
@@ -1430,6 +1495,7 @@ cat("-", file.path(OUT_STEADY_COV, "steady_state_covprofiles_C2C3C4_sample_level
 cat("-", file.path(OUT_STEADY_COV, "steady_state_covprofiles_C2C3C4_swarm_input.csv"), "\n")
 cat("-", file.path(OUT_STEADY_COV, "steady_state_covprofiles_C2C3C4_kw_stats.csv"), "\n")
 cat("-", file.path(OUT_STEADY_COV, "steady_state_covprofiles_C2C3C4_pairwise_stats_pctdiff.csv"), "\n")
+cat("-", file.path(OUT_STEADY_COV, "steady_state_covprofiles_C2C3C4_pairwise_stats_linear_micropeak.csv"), "\n")
 cat("-", file.path(OUT_STEADY_COV, "steady_state_covprofiles_C2C3C4.png"), "\n\n")
 cat("-", file.path(OUT_STEADY_COV, "steady_state_covprofiles_C2C3C4_stem_only.png"), "\n")
 cat("-", file.path(OUT_STEADY_COV, "steady_state_covprofiles_C2C3C4_swarm_by_study.png"), "\n\n")
@@ -1449,4 +1515,713 @@ cat("-", file.path(OUT_LIT, "literature_context_interpretation_table.csv"), "\n"
 
 ```{r session-info}
 sessionInfo()
+```
+
+
+## 16. Chromatin Modifier Mutant Analysis: PRJNA926890 (Tet KO, DNMT)
+
+This section explores the chromatin accessibility changes in epiblast cells from the PRJNA926890 study, focusing on wild-type, Tet knockout (KO), and DNMT mutant conditions. We replicate the PCA and coverage profile analyses for C2, C3, and C4 peaks, as above, to compare the effects of these chromatin modifier mutations.
+
+### 16.1. Subset Metadata and Matrix for PRJNA926890
+
+```{r prjna926890-subset}
+extract_day_label <- function(x) {
+  x <- tolower(clean_str(x))
+  dplyr::case_when(
+    stringr::str_detect(x, "(^|[^a-z0-9])d[ _-]*1([^0-9]|$)|\\bday[ _-]*1\\b") ~ "D1",
+    stringr::str_detect(x, "(^|[^a-z0-9])d[ _-]*2([^0-9]|$)|\\bday[ _-]*2\\b") ~ "D2",
+    TRUE ~ NA_character_
+  )
+}
+
+prjna_id <- "PRJNA926890"
+meta_prjna <- meta_class %>%
+  filter(study_accession == prjna_id, bw_exists, inferred_state %in% c("EpiSC", "EpiLC", "ESC")) %>%
+  mutate(
+    # D1/D2 as EpiLC
+    inferred_state = case_when(
+      grepl("day[ _-]*1|d1", sample_title, ignore.case = TRUE) ~ "EpiLC",
+      grepl("day[ _-]*2|d2", sample_title, ignore.case = TRUE) ~ "EpiLC",
+      TRUE ~ inferred_state
+    ),
+    mutant_type = case_when(
+      grepl("tet", mutant_label, ignore.case = TRUE) ~ "Tet_KO",
+      grepl("dnmt", mutant_label, ignore.case = TRUE) ~ "DNMT_KO",
+      has_wt_keyword & !has_mut_keyword ~ "WT",
+      TRUE ~ "Other"
+    ),
+    # Parse day robustly from sample title (e.g. ATAC_DNMT_WT_EpiLC_D2_rep1),
+    # with sample_id as fallback.
+    day = dplyr::coalesce(extract_day_label(sample_title), extract_day_label(sample_id))
+  ) %>%
+  filter(mutant_type %in% c("WT", "Tet_KO", "DNMT_KO"))
+
+prjna_ids <- intersect(meta_prjna$sample_id, rownames(peak_matrix_norm))
+prjna_mat <- peak_matrix_norm[prjna_ids, , drop = FALSE]
+meta_prjna <- meta_prjna %>% filter(sample_id %in% rownames(prjna_mat))
+
+cat("PRJNA926890 samples:", nrow(meta_prjna), "\n")
+table(meta_prjna$mutant_type, meta_prjna$inferred_state)
+table(meta_prjna$mutant_type, meta_prjna$day, useNA = "ifany")
+```
+
+### 16.2. PCA: C2, C3, C4 Peaks in PRJNA926890
+
+```{r prjna926890-pca, fig.width=10, fig.height=8}
+prjna_cluster_idx <- split(peak_annot$peak_id, peak_annot$cluster)
+
+run_pca_subset_prjna <- function(mat, peak_ids, meta_df, title_prefix) {
+  peak_ids <- intersect(peak_ids, colnames(mat))
+  if (length(peak_ids) < 2) return(NULL)
+  m <- mat[, peak_ids, drop = FALSE]
+  m <- sanitize_numeric_matrix(m)
+  m[m < 0] <- 0
+  keep_cols <- matrixStats::colVars(m, na.rm = TRUE)
+  keep_cols <- is.finite(keep_cols) & keep_cols > 1e-10
+  m <- m[, keep_cols, drop = FALSE]
+  if (ncol(m) < 2 || nrow(m) < 3) return(NULL)
+  m_log <- log2(m + 1)
+  keep_log <- matrixStats::colVars(m_log, na.rm = TRUE)
+  keep_log <- is.finite(keep_log) & keep_log > 1e-8
+  m_log <- m_log[, keep_log, drop = FALSE]
+  if (ncol(m_log) < 2 || nrow(m_log) < 3) return(NULL)
+  pca <- prcomp(m_log, center = TRUE, scale. = FALSE)
+  if (ncol(pca$x) < 2) return(NULL)
+  var_exp <- (pca$sdev^2) / sum(pca$sdev^2)
+  df <- tibble(sample_id = rownames(m_log), PC1 = pca$x[, 1], PC2 = pca$x[, 2]) %>%
+    left_join(meta_df, by = "sample_id")
+  p <- ggplot(df, aes(PC1, PC2, color = mutant_type, shape = inferred_state)) +
+    geom_point(size = 2.5, alpha = 0.92) +
+    scale_color_manual(values = c("WT" = "#4D4D4D", "Tet_KO" = "#E15759", "DNMT_KO" = "#59A14F")) +
+    theme_pub() +
+    labs(
+      title = title_prefix,
+      x = paste0("PC1 (", sprintf("%.1f", 100 * var_exp[1]), "%)"),
+      y = paste0("PC2 (", sprintf("%.1f", 100 * var_exp[2]), "%)"),
+      color = "Condition",
+      shape = "State"
+    )
+  p
+}
+
+p_c2 <- run_pca_subset_prjna(prjna_mat, prjna_cluster_idx[["C2"]], meta_prjna, "PRJNA926890: C2 marker peaks")
+p_c3 <- run_pca_subset_prjna(prjna_mat, prjna_cluster_idx[["C3"]], meta_prjna, "PRJNA926890: C3 marker peaks")
+p_c4 <- run_pca_subset_prjna(prjna_mat, prjna_cluster_idx[["C4"]], meta_prjna, "PRJNA926890: C4 marker peaks")
+
+patchwork::wrap_plots(list(p_c2, p_c3, p_c4), ncol = 3)
+```
+
+### 16.3. Coverage Profiles: C2, C3, C4 Peaks by Condition
+
+```{r prjna926890-covprofiles, fig.width=9.8, fig.height=2.9}
+feature_recentered_prjna <- make_profile_window(Signac::StringToGRanges(peak_annot$region, sep = c("-", "-")), window_bp = profile_window_bp)
+feature_recentered_prjna$cluster <- peak_annot$cluster
+
+build_cluster_condition_profile <- function(cluster_name) {
+  idx <- which(feature_recentered_prjna$cluster == cluster_name)
+  if (length(idx) == 0) return(list(profile = tibble(), sample = tibble()))
+  gr <- feature_recentered_prjna[idx]
+  st <- meta_prjna %>%
+    filter(file.exists(bw_path))
+  if (nrow(st) < 2) return(list(profile = tibble(), sample = tibble()))
+  cvglists <- lapply(st$bw_path, function(p) {
+    rtracklayer::import(p, format = "BigWig", which = gr, as = "RleList")
+  })
+  names(cvglists) <- st$sample_id
+  sig <- ChIPpeakAnno::featureAlignedSignal(cvglists, gr, upstream = profile_window_bp, downstream = profile_window_bp)
+  sample_profiles <- purrr::imap_dfr(sig, function(mat, sid) {
+    tibble(
+      sample_id = sid,
+      position_bp = seq(-profile_window_bp, profile_window_bp, length.out = ncol(mat)),
+      sample_mean_signal = colMeans(log2(mat + 1), na.rm = TRUE),
+      sample_mean_signal_linear = colMeans(mat, na.rm = TRUE)
+    )
+  }) %>%
+    left_join(st %>% select(sample_id, mutant_type, inferred_state, day), by = "sample_id")
+  profile_cond <- sample_profiles %>%
+    group_by(mutant_type, position_bp) %>%
+    summarise(
+      mean_signal = mean(sample_mean_signal, na.rm = TRUE),
+      n_samples = dplyr::n_distinct(sample_id),
+      sd_signal = sd(sample_mean_signal, na.rm = TRUE),
+      se_signal = sd_signal / sqrt(pmax(n_samples, 1)),
+      ci_mult = dplyr::if_else(n_samples > 1, qt(0.975, df = pmax(n_samples - 1, 1)), NA_real_),
+      ci_low = dplyr::if_else(
+        n_samples > 1,
+        mean_signal - ci_mult * se_signal,
+        mean_signal
+      ),
+      ci_high = dplyr::if_else(
+        n_samples > 1,
+        mean_signal + ci_mult * se_signal,
+        mean_signal
+      ),
+      .groups = "drop"
+    ) %>%
+    mutate(cluster = cluster_name)
+  sample_level <- sample_profiles %>%
+    group_by(sample_id, mutant_type, inferred_state, day) %>%
+    summarise(
+      profile_mean_signal = mean(sample_mean_signal, na.rm = TRUE),
+      micropeak_mean_signal = mean(sample_mean_signal[abs(position_bp) <= half_width_bp], na.rm = TRUE),
+      profile_mean_signal_linear = mean(sample_mean_signal_linear, na.rm = TRUE),
+      micropeak_mean_signal_linear = mean(sample_mean_signal_linear[abs(position_bp) <= half_width_bp], na.rm = TRUE),
+      .groups = "drop"
+    ) %>%
+    mutate(cluster = cluster_name, micropeak_half_width_bp = half_width_bp)
+  list(profile = profile_cond, sample = sample_level)
+}
+
+# Extract PER-PEAK sample-level statistics separately for key gene analysis
+extract_per_peak_effects <- function(cluster_name) {
+  idx <- which(feature_recentered_prjna$cluster == cluster_name)
+  if (length(idx) == 0) return(tibble())
+  gr <- feature_recentered_prjna[idx]
+  peak_ids_cluster <- peak_annot$peak_id[peak_annot$cluster == cluster_name]
+  
+  st <- meta_prjna %>% filter(file.exists(bw_path))
+  if (nrow(st) < 2) return(tibble())
+  
+  cvglists <- lapply(st$bw_path, function(p) {
+    rtracklayer::import(p, format = "BigWig", which = gr, as = "RleList")
+  })
+  names(cvglists) <- st$sample_id
+  sig <- ChIPpeakAnno::featureAlignedSignal(cvglists, gr, upstream = profile_window_bp, downstream = profile_window_bp)
+  
+  # Extract per-peak micropeak signal for each sample
+  per_peak_effects <- purrr::imap_dfr(sig, function(mat, sid) {
+    # mat is peaks (rows) x positions (columns)
+    # Extract mean signal within micropeak window for each peak
+    peak_window_idx <- abs(seq(-profile_window_bp, profile_window_bp, length.out = ncol(mat))) <= half_width_bp
+    micropeak_means <- rowMeans(log2(mat[, peak_window_idx, drop = FALSE] + 1), na.rm = TRUE)
+    micropeak_means_linear <- rowMeans(mat[, peak_window_idx, drop = FALSE], na.rm = TRUE)
+    
+    tibble(
+      sample_id = sid,
+      peak_id = peak_ids_cluster,
+      micropeak_signal = micropeak_means,
+      micropeak_signal_linear = micropeak_means_linear
+    )
+  }) %>%
+    left_join(st %>% select(sample_id, mutant_type, inferred_state, day), by = "sample_id") %>%
+    left_join(peak_annot %>% select(peak_id, primary_gene, cluster, region), by = "peak_id")
+  
+  per_peak_effects
+}
+
+# Also extract per-peak coverage profiles (positions) for individual peak plots
+extract_per_peak_coverage <- function(cluster_name) {
+  idx <- which(feature_recentered_prjna$cluster == cluster_name)
+  if (length(idx) == 0) return(tibble())
+  gr <- feature_recentered_prjna[idx]
+  peak_ids_cluster <- peak_annot$peak_id[peak_annot$cluster == cluster_name]
+  
+  st <- meta_prjna %>% filter(file.exists(bw_path))
+  if (nrow(st) < 2) return(tibble())
+  
+  cvglists <- lapply(st$bw_path, function(p) {
+    rtracklayer::import(p, format = "BigWig", which = gr, as = "RleList")
+  })
+  names(cvglists) <- st$sample_id
+  sig <- ChIPpeakAnno::featureAlignedSignal(cvglists, gr, upstream = profile_window_bp, downstream = profile_window_bp)
+  
+  # Extract per-peak per-position signal for each sample
+  per_peak_cov <- purrr::imap_dfr(sig, function(mat, sid) {
+    # mat is peaks (rows) x positions (columns)
+    purrr::imap_dfr(seq_len(nrow(mat)), function(peak_idx, .idx) {
+      tibble(
+        sample_id = sid,
+        peak_id = peak_ids_cluster[peak_idx],
+        position_bp = seq(-profile_window_bp, profile_window_bp, length.out = ncol(mat)),
+        signal = log2(mat[peak_idx, ] + 1)
+      )
+    })
+  }) %>%
+    left_join(st %>% select(sample_id, mutant_type, inferred_state, day), by = "sample_id") %>%
+    left_join(peak_annot %>% select(peak_id, primary_gene, cluster, region), by = "peak_id")
+  
+  per_peak_cov
+}
+
+cov_build_prjna <- lapply(c("C2", "C3", "C4"), build_cluster_condition_profile)
+cov_prjna <- bind_rows(lapply(cov_build_prjna, `[[`, "profile"))
+cov_prjna_sample <- bind_rows(lapply(cov_build_prjna, `[[`, "sample"))
+
+# Extract per-peak stats for downstream analysis
+per_peak_prjna <- bind_rows(lapply(c("C2", "C3", "C4"), extract_per_peak_effects))
+per_peak_cov_prjna <- bind_rows(lapply(c("C2", "C3", "C4"), extract_per_peak_coverage))
+
+# Calculate % change and pairwise stats for micropeak window (on aggregate data)
+cov_prjna_stats <- cov_prjna_sample %>%
+  filter(is.finite(micropeak_mean_signal), !is.na(mutant_type))
+
+state_means_prjna <- cov_prjna_stats %>%
+  group_by(cluster, mutant_type) %>%
+  summarise(mean_signal = mean(micropeak_mean_signal, na.rm = TRUE), .groups = "drop")
+
+pairwise_stats_prjna <- cov_prjna_stats %>%
+  group_by(cluster) %>%
+  group_modify(~{
+    d <- .x
+    st <- sort(unique(as.character(d$mutant_type)))
+    if (length(st) < 2) return(tibble())
+    cmb <- combn(st, 2, simplify = FALSE)
+    bind_rows(lapply(cmb, function(cc) {
+      x <- d$micropeak_mean_signal[d$mutant_type == cc[1]]
+      y <- d$micropeak_mean_signal[d$mutant_type == cc[2]]
+      wt <- suppressWarnings(wilcox.test(x, y, exact = FALSE))
+      tibble(group1 = cc[1], group2 = cc[2], p = as.numeric(wt$p.value))
+    }))
+  }) %>%
+  ungroup() %>%
+  mutate(p_adj_bh = p.adjust(p, method = "BH")) %>%
+  left_join(state_means_prjna %>% dplyr::rename(group1 = mutant_type, mean1 = mean_signal), by = c("cluster", "group1")) %>%
+  left_join(state_means_prjna %>% dplyr::rename(group2 = mutant_type, mean2 = mean_signal), by = c("cluster", "group2")) %>%
+  mutate(
+    pct_diff_group1_vs_group2 = 100 * (mean1 - mean2) / pmax(abs(mean2), 1e-9),
+    fold_change_group1_vs_group2 = (mean1 + 1e-9) / (mean2 + 1e-9),
+    log2_fold_change_group1_vs_group2 = log2((mean1 + 1e-9) / (mean2 + 1e-9)),
+    higher_state = ifelse(mean1 >= mean2, group1, group2),
+    significant = p_adj_bh < fdr_cutoff
+  )
+
+state_means_prjna_linear <- cov_prjna_stats %>%
+  group_by(cluster, mutant_type) %>%
+  summarise(mean_signal_linear = mean(micropeak_mean_signal_linear, na.rm = TRUE), .groups = "drop")
+
+pairwise_stats_prjna_linear <- cov_prjna_stats %>%
+  group_by(cluster) %>%
+  group_modify(~{
+    d <- .x %>% filter(is.finite(micropeak_mean_signal_linear))
+    st <- sort(unique(as.character(d$mutant_type)))
+    if (length(st) < 2) return(tibble())
+    cmb <- combn(st, 2, simplify = FALSE)
+    bind_rows(lapply(cmb, function(cc) {
+      x <- d$micropeak_mean_signal_linear[d$mutant_type == cc[1]]
+      y <- d$micropeak_mean_signal_linear[d$mutant_type == cc[2]]
+      wt <- suppressWarnings(wilcox.test(x, y, exact = FALSE))
+      tibble(group1 = cc[1], group2 = cc[2], p = as.numeric(wt$p.value))
+    }))
+  }) %>%
+  ungroup() %>%
+  mutate(p_adj_bh = p.adjust(p, method = "BH")) %>%
+  left_join(state_means_prjna_linear %>% dplyr::rename(group1 = mutant_type, mean1_linear = mean_signal_linear), by = c("cluster", "group1")) %>%
+  left_join(state_means_prjna_linear %>% dplyr::rename(group2 = mutant_type, mean2_linear = mean_signal_linear), by = c("cluster", "group2")) %>%
+  mutate(
+    pct_diff_group1_vs_group2_linear = 100 * (mean1_linear - mean2_linear) / pmax(abs(mean2_linear), 1e-9),
+    fold_change_group1_vs_group2_linear = (mean1_linear + 1e-9) / (mean2_linear + 1e-9),
+    log2_fold_change_group1_vs_group2_linear = log2((mean1_linear + 1e-9) / (mean2_linear + 1e-9)),
+    higher_state_linear = ifelse(mean1_linear >= mean2_linear, group1, group2),
+    significant = p_adj_bh < fdr_cutoff
+  )
+
+readr::write_csv(pairwise_stats_prjna, file.path(OUT_STUDY_TABLES, "PRJNA926890_covprofiles_C2C3C4_pairwise_stats_log_micropeak.csv"))
+readr::write_csv(pairwise_stats_prjna_linear, file.path(OUT_STUDY_TABLES, "PRJNA926890_covprofiles_C2C3C4_pairwise_stats_linear_micropeak.csv"))
+
+y_lim_max_prjna <- max(cov_prjna$ci_high, na.rm = TRUE) * 1.05
+y_lim_max_prjna <- ifelse(is.finite(y_lim_max_prjna) && y_lim_max_prjna > 0, y_lim_max_prjna, 1)
+
+p_cov_prjna <- ggplot(cov_prjna, aes(position_bp, mean_signal, color = mutant_type, fill = mutant_type)) +
+  geom_rect(
+    data = tibble(cluster = c("C2", "C3", "C4"), xmin = -half_width_bp, xmax = half_width_bp, ymin = -Inf, ymax = Inf),
+    aes(xmin = xmin, xmax = xmax, ymin = ymin, ymax = ymax),
+    inherit.aes = FALSE,
+    fill = "#F4D03F35",
+    color = NA
+  ) +
+  geom_ribbon(aes(ymin = ci_low, ymax = ci_high), alpha = 0.20, linewidth = 0, show.legend = FALSE) +
+  geom_line(linewidth = 1.0) +
+  geom_vline(xintercept = 0, linetype = "dashed", linewidth = 0.35, color = "grey30") +
+  facet_wrap(~cluster, scales = "fixed", ncol = 3) +
+  scale_color_manual(values = c("WT" = "#4D4D4D", "Tet_KO" = "#E15759", "DNMT_KO" = "#59A14F"), drop = FALSE) +
+  scale_fill_manual(values = c("WT" = "#4D4D4D", "Tet_KO" = "#E15759", "DNMT_KO" = "#59A14F"), drop = FALSE) +
+  coord_cartesian(ylim = c(0, y_lim_max_prjna)) +
+  theme_pub() +
+  labs(
+    title = "PRJNA926890: Coverage profiles around C2/C3/C4 marker peaks",
+    subtitle = paste0(
+      "Cluster-specific profiles (C2/C3/C4), ±2 kb around peak center | faint ribbon = 95% CI of the mean profile | ",
+      "all inferential statistics use only the yellow center micropeak window (±", half_width_bp, " bp)"
+    ),
+    x = "Position from peak center (bp)",
+    y = "Mean log2(signal + 1)",
+    color = "Condition"
+  )
+
+p_cov_prjna
+
+ggsave(file.path(OUT_STUDY_PLOTS, "PRJNA926890_covprofiles_C2C3C4_all_days.png"), p_cov_prjna, width = 8, height = 3, dpi = 550)
+ggsave(file.path(OUT_STUDY_PLOTS, "PRJNA926890_covprofiles_C2C3C4_all_days.svg"), p_cov_prjna, width = 8, height = 3)
+
+# Day-specific aggregate profiles, same geometry as Section 8 for figure stacking.
+cov_prjna_by_day <- per_peak_cov_prjna %>%
+  filter(!is.na(day), !is.na(mutant_type), is.finite(signal)) %>%
+  group_by(cluster, day, mutant_type, sample_id, position_bp) %>%
+  summarise(
+    # Mean across peaks for each sample at each position.
+    sample_mean_signal = mean(signal, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  group_by(cluster, day, mutant_type, position_bp) %>%
+  summarise(
+    mean_signal = mean(sample_mean_signal, na.rm = TRUE),
+    n_samples = dplyr::n_distinct(sample_id),
+    sd_signal = sd(sample_mean_signal, na.rm = TRUE),
+    se_signal = sd_signal / sqrt(pmax(n_samples, 1)),
+    ci_mult = dplyr::if_else(n_samples > 1, qt(0.975, df = pmax(n_samples - 1, 1)), NA_real_),
+    ci_low = dplyr::if_else(n_samples > 1, mean_signal - ci_mult * se_signal, mean_signal),
+    ci_high = dplyr::if_else(n_samples > 1, mean_signal + ci_mult * se_signal, mean_signal),
+    .groups = "drop"
+  )
+
+for (dd in sort(unique(na.omit(cov_prjna_by_day$day)))) {
+  pd <- cov_prjna_by_day %>% filter(day == dd)
+  y_lim_day <- max(pd$ci_high, na.rm = TRUE) * 1.05
+  y_lim_day <- ifelse(is.finite(y_lim_day) && y_lim_day > 0, y_lim_day, 1)
+
+  p_cov_prjna_day <- ggplot(pd, aes(position_bp, mean_signal, color = mutant_type, fill = mutant_type)) +
+    geom_rect(
+      data = tibble(cluster = c("C2", "C3", "C4"), xmin = -half_width_bp, xmax = half_width_bp, ymin = -Inf, ymax = Inf),
+      aes(xmin = xmin, xmax = xmax, ymin = ymin, ymax = ymax),
+      inherit.aes = FALSE,
+      fill = "#F4D03F35",
+      color = NA
+    ) +
+    geom_ribbon(aes(ymin = ci_low, ymax = ci_high), alpha = 0.20, linewidth = 0, show.legend = FALSE) +
+    geom_line(linewidth = 1.0) +
+    geom_vline(xintercept = 0, linetype = "dashed", linewidth = 0.35, color = "grey30") +
+    facet_wrap(~cluster, scales = "fixed", ncol = 3) +
+    scale_color_manual(values = c("WT" = "#4D4D4D", "Tet_KO" = "#E15759", "DNMT_KO" = "#59A14F"), drop = FALSE) +
+    scale_fill_manual(values = c("WT" = "#4D4D4D", "Tet_KO" = "#E15759", "DNMT_KO" = "#59A14F"), drop = FALSE) +
+    coord_cartesian(ylim = c(0, y_lim_day)) +
+    theme_pub() +
+    labs(
+      title = paste0("PRJNA926890: Coverage profiles around C2/C3/C4 marker peaks (", dd, ")"),
+      subtitle = paste0("Day-specific mutant profiles (", dd, "), ±2 kb around peak center | faint ribbon = 95% CI"),
+      x = "Position from peak center (bp)",
+      y = "Mean log2(signal + 1)",
+      color = "Condition"
+    )
+
+  print(p_cov_prjna_day)
+  ggsave(file.path(OUT_STUDY_PLOTS, paste0("PRJNA926890_covprofiles_C2C3C4_", dd, ".png")), p_cov_prjna_day, width = 9.8, height = 2.9, dpi = 550)
+  ggsave(file.path(OUT_STUDY_PLOTS, paste0("PRJNA926890_covprofiles_C2C3C4_", dd, ".svg")), p_cov_prjna_day, width = 9.8, height = 2.9)
+}
+
+# Optional D2-only combined view (if available), same ratio as Section 8.
+cov_prjna_d2 <- cov_prjna_by_day %>% filter(day == "D2")
+if (nrow(cov_prjna_d2) > 0) {
+  y_lim_d2 <- max(cov_prjna_d2$ci_high, na.rm = TRUE) * 1.05
+  y_lim_d2 <- ifelse(is.finite(y_lim_d2) && y_lim_d2 > 0, y_lim_d2, 1)
+
+  p_cov_prjna_d2 <- ggplot(cov_prjna_d2, aes(position_bp, mean_signal, color = mutant_type, fill = mutant_type)) +
+    geom_rect(
+      data = tibble(cluster = c("C2", "C3", "C4"), xmin = -half_width_bp, xmax = half_width_bp, ymin = -Inf, ymax = Inf),
+      aes(xmin = xmin, xmax = xmax, ymin = ymin, ymax = ymax),
+      inherit.aes = FALSE,
+      fill = "#F4D03F35",
+      color = NA
+    ) +
+    geom_ribbon(aes(ymin = ci_low, ymax = ci_high), alpha = 0.20, linewidth = 0, show.legend = FALSE) +
+    geom_line(linewidth = 1.0) +
+    geom_vline(xintercept = 0, linetype = "dashed", linewidth = 0.35, color = "grey30") +
+    facet_wrap(~cluster, scales = "fixed", ncol = 3) +
+    scale_color_manual(values = c("WT" = "#4D4D4D", "Tet_KO" = "#E15759", "DNMT_KO" = "#59A14F"), drop = FALSE) +
+    scale_fill_manual(values = c("WT" = "#4D4D4D", "Tet_KO" = "#E15759", "DNMT_KO" = "#59A14F"), drop = FALSE) +
+    coord_cartesian(ylim = c(0, y_lim_d2)) +
+    theme_pub() +
+    labs(
+      title = "PRJNA926890: Coverage profiles around C2/C3/C4 marker peaks (D2 only)",
+      subtitle = "D2-only mutant profiles, ±2 kb around peak center | faint ribbon = 95% CI",
+      x = "Position from peak center (bp)",
+      y = "Mean log2(signal + 1)",
+      color = "Condition"
+    )
+
+  print(p_cov_prjna_d2)
+  ggsave(file.path(OUT_STUDY_PLOTS, "PRJNA926890_covprofiles_C2C3C4_D2_only.png"), p_cov_prjna_d2, width = 9.8, height = 2.9, dpi = 550)
+  ggsave(file.path(OUT_STUDY_PLOTS, "PRJNA926890_covprofiles_C2C3C4_D2_only.svg"), p_cov_prjna_d2, width = 9.8, height = 2.9)
+}
+
+# Show % change table
+pairwise_stats_prjna
+pairwise_stats_prjna_linear
+
+## 16.4. Peak-Level Effects: TET vs DNMT vs WT (Key Genes and Top Affected Peaks)
+
+```{r prjna926890-peak-level-effects}
+# Key genes of interest - PEAK BY PEAK (not grouped)
+interesting_genes <- c("Nfatc1", "Aplnr", "Mesp1")
+
+key_gene_peaks <- per_peak_prjna %>%
+  filter(primary_gene %in% interesting_genes) %>%
+  group_by(peak_id, primary_gene, cluster) %>%
+  summarise(.groups = "drop") %>%
+  distinct()
+
+cat("Key gene peaks (per-peak analysis):\n")
+key_gene_peaks %>% knitr::kable()
+
+# Per-peak % change for key genes
+peak_effects_key_genes <- per_peak_prjna %>%
+  filter(primary_gene %in% interesting_genes) %>%
+  group_by(peak_id, primary_gene, cluster, mutant_type) %>%
+  summarise(
+    mean_signal = mean(micropeak_signal, na.rm = TRUE),
+    n = dplyr::n(),
+    .groups = "drop"
+  ) %>%
+  tidyr::pivot_wider(names_from = mutant_type, values_from = mean_signal) %>%
+  mutate(
+    pct_change_TetKO_vs_WT = 100 * (Tet_KO - WT) / pmax(abs(WT), 1e-6),
+    pct_change_DNMTKO_vs_WT = 100 * (DNMT_KO - WT) / pmax(abs(WT), 1e-6)
+  ) %>%
+  arrange(primary_gene, cluster, peak_id)
+
+peak_effects_key_genes_linear <- per_peak_prjna %>%
+  filter(primary_gene %in% interesting_genes) %>%
+  group_by(peak_id, primary_gene, cluster, region, mutant_type) %>%
+  summarise(
+    mean_signal_linear = mean(micropeak_signal_linear, na.rm = TRUE),
+    n = dplyr::n(),
+    .groups = "drop"
+  ) %>%
+  tidyr::pivot_wider(names_from = mutant_type, values_from = mean_signal_linear) %>%
+  mutate(
+    pct_change_TetKO_vs_WT_linear = 100 * (Tet_KO - WT) / pmax(abs(WT), 1e-6),
+    pct_change_DNMTKO_vs_WT_linear = 100 * (DNMT_KO - WT) / pmax(abs(WT), 1e-6),
+    fold_change_TetKO_vs_WT_linear = (Tet_KO + 1e-9) / (WT + 1e-9),
+    fold_change_DNMTKO_vs_WT_linear = (DNMT_KO + 1e-9) / (WT + 1e-9)
+  ) %>%
+  arrange(primary_gene, cluster, peak_id)
+
+cat("\nPer-peak % change for key genes (Nfatc1, Aplnr, Mesp1):\n")
+peak_effects_key_genes %>% knitr::kable()
+cat("\nPer-peak % change for key genes using linear micropeak signal (use these for text/legend quantification):\n")
+peak_effects_key_genes_linear %>% knitr::kable()
+
+# For all peaks, find those most affected by TET or DNMT
+all_peak_effects <- per_peak_prjna %>%
+  group_by(peak_id, primary_gene, cluster, mutant_type) %>%
+  summarise(mean_signal = mean(micropeak_signal, na.rm = TRUE), .groups = "drop") %>%
+  tidyr::pivot_wider(names_from = mutant_type, values_from = mean_signal, values_fill = 0) %>%
+  mutate(
+    pct_change_TetKO_vs_WT = 100 * (Tet_KO - WT) / pmax(abs(WT), 1e-6),
+    pct_change_DNMTKO_vs_WT = 100 * (DNMT_KO - WT) / pmax(abs(WT), 1e-6)
+  )
+
+all_peak_effects_linear <- per_peak_prjna %>%
+  group_by(peak_id, primary_gene, cluster, region, mutant_type) %>%
+  summarise(mean_signal_linear = mean(micropeak_signal_linear, na.rm = TRUE), .groups = "drop") %>%
+  tidyr::pivot_wider(names_from = mutant_type, values_from = mean_signal_linear, values_fill = 0) %>%
+  mutate(
+    pct_change_TetKO_vs_WT_linear = 100 * (Tet_KO - WT) / pmax(abs(WT), 1e-6),
+    pct_change_DNMTKO_vs_WT_linear = 100 * (DNMT_KO - WT) / pmax(abs(WT), 1e-6),
+    fold_change_TetKO_vs_WT_linear = (Tet_KO + 1e-9) / (WT + 1e-9),
+    fold_change_DNMTKO_vs_WT_linear = (DNMT_KO + 1e-9) / (WT + 1e-9)
+  )
+
+# Top 10 most affected by TET_KO (increased accessibility)
+top_tet_up <- all_peak_effects %>% arrange(desc(pct_change_TetKO_vs_WT)) %>% slice_head(n = 10) %>%
+  select(peak_id, primary_gene, cluster, WT, Tet_KO, pct_change_TetKO_vs_WT)
+
+# Top 10 most affected by TET_KO (decreased accessibility)
+top_tet_down <- all_peak_effects %>% arrange(pct_change_TetKO_vs_WT) %>% slice_head(n = 10) %>%
+  select(peak_id, primary_gene, cluster, WT, Tet_KO, pct_change_TetKO_vs_WT)
+
+# Top 10 most affected by DNMT_KO (increased accessibility)
+top_dnmt_up <- all_peak_effects %>% arrange(desc(pct_change_DNMTKO_vs_WT)) %>% slice_head(n = 10) %>%
+  select(peak_id, primary_gene, cluster, WT, DNMT_KO, pct_change_DNMTKO_vs_WT)
+
+# Top 10 most affected by DNMT_KO (decreased accessibility)
+top_dnmt_down <- all_peak_effects %>% arrange(pct_change_DNMTKO_vs_WT) %>% slice_head(n = 10) %>%
+  select(peak_id, primary_gene, cluster, WT, DNMT_KO, pct_change_DNMTKO_vs_WT)
+
+top_tet_up_linear <- all_peak_effects_linear %>% arrange(desc(pct_change_TetKO_vs_WT_linear)) %>% slice_head(n = 10) %>%
+  select(peak_id, primary_gene, cluster, region, WT, Tet_KO, pct_change_TetKO_vs_WT_linear, fold_change_TetKO_vs_WT_linear)
+
+top_tet_down_linear <- all_peak_effects_linear %>% arrange(pct_change_TetKO_vs_WT_linear) %>% slice_head(n = 10) %>%
+  select(peak_id, primary_gene, cluster, region, WT, Tet_KO, pct_change_TetKO_vs_WT_linear, fold_change_TetKO_vs_WT_linear)
+
+top_dnmt_up_linear <- all_peak_effects_linear %>% arrange(desc(pct_change_DNMTKO_vs_WT_linear)) %>% slice_head(n = 10) %>%
+  select(peak_id, primary_gene, cluster, region, WT, DNMT_KO, pct_change_DNMTKO_vs_WT_linear, fold_change_DNMTKO_vs_WT_linear)
+
+top_dnmt_down_linear <- all_peak_effects_linear %>% arrange(pct_change_DNMTKO_vs_WT_linear) %>% slice_head(n = 10) %>%
+  select(peak_id, primary_gene, cluster, region, WT, DNMT_KO, pct_change_DNMTKO_vs_WT_linear, fold_change_DNMTKO_vs_WT_linear)
+
+readr::write_csv(peak_effects_key_genes, file.path(OUT_STUDY_TABLES, "PRJNA926890_key_gene_peak_effects_log_micropeak.csv"))
+readr::write_csv(peak_effects_key_genes_linear, file.path(OUT_STUDY_TABLES, "PRJNA926890_key_gene_peak_effects_linear_micropeak.csv"))
+readr::write_csv(all_peak_effects, file.path(OUT_STUDY_TABLES, "PRJNA926890_all_peak_effects_log_micropeak.csv"))
+readr::write_csv(all_peak_effects_linear, file.path(OUT_STUDY_TABLES, "PRJNA926890_all_peak_effects_linear_micropeak.csv"))
+
+cat("\n\n### Top 10 peaks with INCREASED accessibility in Tet_KO:\n")
+top_tet_up %>% knitr::kable()
+
+cat("\n\n### Top 10 peaks with DECREASED accessibility in Tet_KO:\n")
+top_tet_down %>% knitr::kable()
+
+cat("\n\n### Top 10 peaks with INCREASED accessibility in DNMT_KO:\n")
+top_dnmt_up %>% knitr::kable()
+
+cat("\n\n### Top 10 peaks with DECREASED accessibility in DNMT_KO:\n")
+top_dnmt_down %>% knitr::kable()
+
+cat("\n\n### Top 10 peaks with INCREASED accessibility in Tet_KO (linear micropeak signal):\n")
+top_tet_up_linear %>% knitr::kable()
+
+cat("\n\n### Top 10 peaks with DECREASED accessibility in Tet_KO (linear micropeak signal):\n")
+top_tet_down_linear %>% knitr::kable()
+
+cat("\n\n### Top 10 peaks with INCREASED accessibility in DNMT_KO (linear micropeak signal):\n")
+top_dnmt_up_linear %>% knitr::kable()
+
+cat("\n\n### Top 10 peaks with DECREASED accessibility in DNMT_KO (linear micropeak signal):\n")
+top_dnmt_down_linear %>% knitr::kable()
+```
+
+## 16.5. Individual Peak Coverage Profiles: Key Genes + Top Affected Peaks
+
+```{r prjna926890-individual-peak-plots, fig.width=10.2, fig.height=6.2}
+# Select peaks to plot: key genes + top TET/DNMT affected
+peaks_to_plot <- c(
+  key_gene_peaks$peak_id,
+  top_tet_up$peak_id[1:3],
+  top_tet_down$peak_id[1:3],
+  top_dnmt_up$peak_id[1:3],
+  top_dnmt_down$peak_id[1:3]
+) %>% unique()
+
+# For each peak, compute mean + CI by condition and day
+plot_individual_peak <- function(peak_id_sel) {
+  peak_data <- per_peak_cov_prjna %>%
+    filter(peak_id == peak_id_sel)
+  
+  if (nrow(peak_data) == 0) return(NULL)
+  
+  # Aggregate by condition, day, position
+  peak_summary <- peak_data %>%
+    group_by(mutant_type, day, position_bp) %>%
+    summarise(
+      mean_signal = mean(signal, na.rm = TRUE),
+      sd_signal = sd(signal, na.rm = TRUE),
+      n_samples = dplyr::n_distinct(sample_id),
+      se_signal = sd_signal / sqrt(pmax(n_samples, 1)),
+      ci_mult = dplyr::if_else(n_samples > 1, qt(0.975, df = pmax(n_samples - 1, 1)), NA_real_),
+      ci_low = mean_signal - ci_mult * se_signal,
+      ci_high = mean_signal + ci_mult * se_signal,
+      .groups = "drop"
+    )
+
+  peak_summary <- peak_summary %>%
+    filter(!is.na(day), !is.na(mutant_type), is.finite(mean_signal))
+
+  if (nrow(peak_summary) == 0) return(NULL)
+  
+  # Get peak info
+  peak_info <- per_peak_cov_prjna %>% filter(peak_id == peak_id_sel) %>% dplyr::slice(1) %>%
+    transmute(peak_id, primary_gene, cluster, region)
+  
+  y_max <- max(peak_summary$ci_high, na.rm = TRUE) * 1.05
+  y_max <- ifelse(is.finite(y_max) && y_max > 0, y_max, 1)
+  
+  # Plot by day (separate f acets)
+  p <- ggplot(peak_summary, aes(position_bp, mean_signal, color = mutant_type, fill = mutant_type)) +
+    geom_rect(
+      data = tibble(day = unique(peak_summary$day), xmin = -half_width_bp, xmax = half_width_bp, ymin = -Inf, ymax = Inf),
+      aes(xmin = xmin, xmax = xmax, ymin = ymin, ymax = ymax),
+      inherit.aes = FALSE,
+      fill = "#F4D03F35",
+      color = NA
+    ) +
+    geom_ribbon(aes(ymin = ci_low, ymax = ci_high), alpha = 0.25, linewidth = 0, show.legend = FALSE) +
+    geom_line(linewidth = 1.0) +
+    geom_vline(xintercept = 0, linetype = "dashed", linewidth = 0.35, color = "grey30") +
+    facet_wrap(~day, ncol = 2) +
+    scale_color_manual(values = c("WT" = "#4D4D4D", "Tet_KO" = "#E15759", "DNMT_KO" = "#59A14F"), drop = FALSE) +
+    scale_fill_manual(values = c("WT" = "#4D4D4D", "Tet_KO" = "#E15759", "DNMT_KO" = "#59A14F"), drop = FALSE) +
+    coord_cartesian(ylim = c(0, y_max)) +
+    theme_pub() +
+    labs(
+      title = paste0(peak_info$primary_gene, " | ", peak_info$cluster, " | ", peak_info$region),
+      x = "Position from peak center (bp)",
+      y = "Mean log2(signal + 1)",
+      color = "Condition",
+      fill = "Condition"
+    )
+  
+  p
+}
+
+# Generate plots for selected peaks
+peak_plots <- lapply(peaks_to_plot, plot_individual_peak)
+peak_plots <- peak_plots[!sapply(peak_plots, is.null)]
+
+# Display in a grid
+if (length(peak_plots) > 0) {
+  wrap_plots(peak_plots, ncol = 3) &
+    plot_layout(guides = "collect") &
+    theme(legend.position = "bottom")
+}
+
+# D2-only individual peak profiles (if available)
+plot_individual_peak_d2 <- function(peak_id_sel) {
+  peak_data <- per_peak_cov_prjna %>%
+    filter(peak_id == peak_id_sel, day == "D2")
+
+  if (nrow(peak_data) == 0) return(NULL)
+
+  peak_summary <- peak_data %>%
+    group_by(mutant_type, position_bp) %>%
+    summarise(
+      mean_signal = mean(signal, na.rm = TRUE),
+      sd_signal = sd(signal, na.rm = TRUE),
+      n_samples = dplyr::n_distinct(sample_id),
+      se_signal = sd_signal / sqrt(pmax(n_samples, 1)),
+      ci_mult = dplyr::if_else(n_samples > 1, qt(0.975, df = pmax(n_samples - 1, 1)), NA_real_),
+      ci_low = dplyr::if_else(n_samples > 1, mean_signal - ci_mult * se_signal, mean_signal),
+      ci_high = dplyr::if_else(n_samples > 1, mean_signal + ci_mult * se_signal, mean_signal),
+      .groups = "drop"
+    ) %>%
+    filter(!is.na(mutant_type), is.finite(mean_signal))
+
+  if (nrow(peak_summary) == 0) return(NULL)
+
+  peak_info <- per_peak_cov_prjna %>% filter(peak_id == peak_id_sel) %>% dplyr::slice(1) %>%
+    transmute(peak_id, primary_gene, cluster, region)
+
+  y_max <- max(peak_summary$ci_high, na.rm = TRUE) * 1.05
+  y_max <- ifelse(is.finite(y_max) && y_max > 0, y_max, 1)
+
+  ggplot(peak_summary, aes(position_bp, mean_signal, color = mutant_type, fill = mutant_type)) +
+    geom_rect(
+      data = tibble(xmin = -half_width_bp, xmax = half_width_bp, ymin = -Inf, ymax = Inf),
+      aes(xmin = xmin, xmax = xmax, ymin = ymin, ymax = ymax),
+      inherit.aes = FALSE,
+      fill = "#F4D03F35",
+      color = NA
+    ) +
+    geom_ribbon(aes(ymin = ci_low, ymax = ci_high), alpha = 0.25, linewidth = 0, show.legend = FALSE) +
+    geom_line(linewidth = 1.0) +
+    geom_vline(xintercept = 0, linetype = "dashed", linewidth = 0.35, color = "grey30") +
+    scale_color_manual(values = c("WT" = "#4D4D4D", "Tet_KO" = "#E15759", "DNMT_KO" = "#59A14F"), drop = FALSE) +
+    scale_fill_manual(values = c("WT" = "#4D4D4D", "Tet_KO" = "#E15759", "DNMT_KO" = "#59A14F"), drop = FALSE) +
+    coord_cartesian(ylim = c(0, y_max)) +
+    theme_pub() +
+    labs(
+      title = paste0(peak_info$primary_gene, " | ", peak_info$cluster, " | ", peak_info$region, " | D2"),
+      x = "Position from peak center (bp)",
+      y = "Mean log2(signal + 1)",
+      color = "Condition",
+      fill = "Condition"
+    )
+}
+
+peak_plots_d2 <- lapply(peaks_to_plot, plot_individual_peak_d2)
+peak_plots_d2 <- peak_plots_d2[!sapply(peak_plots_d2, is.null)]
+
+if (length(peak_plots_d2) > 0) {
+  wrap_plots(peak_plots_d2, ncol = 3) &
+    plot_layout(guides = "collect") &
+    theme(legend.position = "bottom")
+}
 ```

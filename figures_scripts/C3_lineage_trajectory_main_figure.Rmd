@@ -1,0 +1,2528 @@
+---
+title: "C3 Lineage Trajectories Across Cardiomyocyte, Endothelial, and Endoderm Programs"
+subtitle: "Hypothesis-driven developmental trajectory panel for the C3 chromatin program"
+output:
+  html_notebook:
+    toc: true
+    toc_depth: 3
+    number_sections: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  warning = FALSE,
+  message = TRUE,
+  fig.align = "center",
+  dpi = 300,
+  out.width = "100%"
+)
+options(stringsAsFactors = FALSE)
+```
+
+## 1. Biological Question
+
+**Does the `C3` chromatin program behave like a silent endothelial/endocardial-biased mesoderm program across developmental trajectories?**
+
+This notebook compares three lineage trajectories:
+
+1. `ESC -> cardiomyocyte` (`PRJNA761997`)
+2. `ESC -> HE1 -> HE2` endothelial emergence, using the locally available serum `ES/HE1/HE2` samples from the same enhancer-relay system (`PRJNA816847` + `PRJNA816849`)
+3. `EpiSC -> definitive endoderm` (`PRJNA784930`)
+
+The main idea is simple:
+
+- if `C3` is endothelial/endocardial-biased mesoderm, it should rise in endothelial-emergence contexts
+- it may overlap partly with cardiac differentiation
+- it should stay low or diverge in definitive endoderm
+- `C2` should provide the reciprocal endoderm-favoring comparison
+
+## 2. Packages and Paths
+
+```{r packages}
+cran_pkgs <- c(
+  "tidyverse", "readxl", "patchwork", "scales", "glue",
+  "matrixStats", "svglite"
+)
+bioc_pkgs <- c(
+  "ComplexHeatmap", "circlize", "GenomicRanges", "IRanges", "rtracklayer",
+  "AnnotationDbi", "GenomicFeatures", "TxDb.Mmusculus.UCSC.mm10.knownGene",
+  "org.Mm.eg.db"
+)
+
+missing_cran <- cran_pkgs[!vapply(cran_pkgs, requireNamespace, logical(1), quietly = TRUE)]
+if (length(missing_cran) > 0) {
+  install.packages(missing_cran, repos = "https://cloud.r-project.org")
+}
+
+if (!requireNamespace("BiocManager", quietly = TRUE)) {
+  install.packages("BiocManager", repos = "https://cloud.r-project.org")
+}
+
+missing_bioc <- bioc_pkgs[!vapply(bioc_pkgs, requireNamespace, logical(1), quietly = TRUE)]
+if (length(missing_bioc) > 0) {
+  BiocManager::install(missing_bioc, ask = FALSE, update = FALSE)
+}
+
+required_pkgs <- c(cran_pkgs, bioc_pkgs)
+still_missing <- required_pkgs[!vapply(required_pkgs, requireNamespace, logical(1), quietly = TRUE)]
+if (length(still_missing) > 0) {
+  stop("Missing required packages after installation attempt: ", paste(still_missing, collapse = ", "))
+}
+
+suppressPackageStartupMessages({
+  library(tidyverse)
+  library(readxl)
+  library(patchwork)
+  library(ComplexHeatmap)
+  library(circlize)
+  library(scales)
+  library(glue)
+  library(matrixStats)
+  library(svglite)
+  library(GenomicRanges)
+  library(IRanges)
+  library(rtracklayer)
+  library(AnnotationDbi)
+  library(GenomicFeatures)
+})
+
+txdb <- getNamespace("TxDb.Mmusculus.UCSC.mm10.knownGene")$TxDb.Mmusculus.UCSC.mm10.knownGene
+orgdb <- getNamespace("org.Mm.eg.db")$org.Mm.eg.db
+
+ROOT_DIR <- normalizePath("..", mustWork = TRUE)
+DATA_DIR <- file.path(ROOT_DIR, "data", "ESC_other")
+MARKER_PEAKS_FILE <- file.path(ROOT_DIR, "results", "Epiblast_clusters_marker_peaks_annotated_reg_log2FC0.5.tsv")
+RESULTS_DIR <- file.path(ROOT_DIR, "results", "C3_lineage_trajectory_main_figure")
+FIGURES_DIR <- file.path(RESULTS_DIR, "figures")
+TABLES_DIR <- file.path(RESULTS_DIR, "tables")
+OBJECTS_DIR <- file.path(RESULTS_DIR, "objects")
+for (d in c(RESULTS_DIR, FIGURES_DIR, TABLES_DIR, OBJECTS_DIR)) {
+  if (!dir.exists(d)) dir.create(d, recursive = TRUE, showWarnings = FALSE)
+}
+
+lineage_colors <- c(
+  "Cardiomyocyte" = "#f9766e",
+  "Endothelial" = "#00bfc4",
+  "Endoderm" = "#7CAE00"
+)
+
+lineage_order <- c("Cardiomyocyte", "Endothelial", "Endoderm")
+```
+
+## 3. Metadata Discovery and Schema Selection
+
+```{r metadata-discovery}
+read_any_table <- function(path) {
+  ext <- tolower(tools::file_ext(path))
+  if (ext == "csv") {
+    first_line <- readLines(path, n = 1, warn = FALSE)
+    delim <- if (grepl(";", first_line) && !grepl(",", first_line)) ";" else ","
+    return(readr::read_delim(path, delim = delim, show_col_types = FALSE, progress = FALSE))
+  }
+  if (ext %in% c("tsv", "txt")) {
+    first_line <- readLines(path, n = 1, warn = FALSE)
+    delim <- if (grepl("\t", first_line)) "\t" else if (grepl(";", first_line)) ";" else ","
+    return(readr::read_delim(path, delim = delim, show_col_types = FALSE, progress = FALSE))
+  }
+  if (ext == "xlsx") {
+    return(readxl::read_xlsx(path))
+  }
+  stop("Unsupported metadata format: ", path)
+}
+
+normalize_colnames <- function(x) {
+  x %>% gsub("[^A-Za-z0-9]+", "_", .) %>% gsub("(^_|_$)", "", .) %>% tolower()
+}
+
+metadata_candidates <- list.files(ROOT_DIR, recursive = TRUE, full.names = TRUE) %>%
+  tibble(path = .) %>%
+  filter(grepl("\\.(csv|tsv|txt|xlsx)$", path, ignore.case = TRUE)) %>%
+  mutate(file_name = basename(path)) %>%
+  filter(grepl("metadata|annotated|classified", file_name, ignore.case = TRUE))
+
+score_metadata_candidate <- function(path) {
+  df <- tryCatch(read_any_table(path), error = function(e) NULL)
+  if (is.null(df)) return(tibble(score = -Inf, rows = NA_integer_, cols = NA_integer_))
+  cn <- normalize_colnames(names(df))
+  score <- 0
+  score <- score + sum(c("filename", "study_accession", "study_title", "experiment_title", "sample_title", "cell_state") %in% cn) * 10
+  if ("study_accession" %in% cn && any(df[[which(cn == "study_accession")]] %in% c("PRJNA761997", "PRJNA816847", "PRJNA816849", "PRJNA784930"), na.rm = TRUE)) score <- score + 50
+  if ("filename" %in% cn && any(grepl("\\.bw$", df[[which(cn == "filename")]], ignore.case = TRUE), na.rm = TRUE)) score <- score + 20
+  tibble(score = score, rows = nrow(df), cols = ncol(df))
+}
+
+metadata_scored <- metadata_candidates %>%
+  mutate(tmp = purrr::map(path, score_metadata_candidate)) %>%
+  tidyr::unnest(tmp) %>%
+  arrange(desc(score), desc(rows), desc(cols))
+
+preferred_metadata_path <- file.path(ROOT_DIR, "ATAC_bigwig_metadata_AIannotated.csv")
+metadata_path <- if (file.exists(preferred_metadata_path)) preferred_metadata_path else metadata_scored %>% dplyr::slice(1) %>% dplyr::pull(path)
+metadata_raw <- read_any_table(metadata_path)
+metadata_colmap <- tibble(original = names(metadata_raw), normalized = normalize_colnames(names(metadata_raw)))
+
+pick_exact <- function(df, exact_name) {
+  cn <- normalize_colnames(names(df))
+  if (exact_name %in% cn) names(df)[match(exact_name, cn)] else NA_character_
+}
+
+schema_tbl <- tibble(
+  role = c("study", "study_title", "experiment_title", "sample_title", "cell_state", "perturbation", "file_name"),
+  chosen_column = c(
+    pick_exact(metadata_raw, "study_accession"),
+    pick_exact(metadata_raw, "study_title"),
+    pick_exact(metadata_raw, "experiment_title"),
+    pick_exact(metadata_raw, "sample_title"),
+    pick_exact(metadata_raw, "cell_state"),
+    pick_exact(metadata_raw, "perturbation"),
+    pick_exact(metadata_raw, "filename")
+  )
+)
+
+metadata_tbl <- metadata_raw %>%
+  transmute(
+    study_accession = .data[[schema_tbl$chosen_column[schema_tbl$role == "study"]]],
+    study_title = .data[[schema_tbl$chosen_column[schema_tbl$role == "study_title"]]],
+    experiment_title = .data[[schema_tbl$chosen_column[schema_tbl$role == "experiment_title"]]],
+    sample_title = .data[[schema_tbl$chosen_column[schema_tbl$role == "sample_title"]]],
+    cell_state = .data[[schema_tbl$chosen_column[schema_tbl$role == "cell_state"]]],
+    perturbation = .data[[schema_tbl$chosen_column[schema_tbl$role == "perturbation"]]],
+    filename = .data[[schema_tbl$chosen_column[schema_tbl$role == "file_name"]]]
+  )
+
+readr::write_csv(metadata_scored, file.path(TABLES_DIR, "metadata_candidate_scoring.csv"))
+readr::write_csv(schema_tbl, file.path(TABLES_DIR, "metadata_schema_selected_columns.csv"))
+cat("Selected metadata file:\n- ", metadata_path, "\n", sep = "")
+knitr::kable(schema_tbl, caption = "Metadata columns used in this notebook")
+```
+
+## 4. Load Strict Marker Peaks and Select Lineage Samples
+
+```{r sample-annotation}
+marker_peaks_all <- read.delim(MARKER_PEAKS_FILE, sep = "\t", stringsAsFactors = FALSE)
+
+parse_replicate <- function(x) {
+  out <- str_match(x, "(R|rep|BioRep)\\s*([A-Za-z0-9]+)")[, 3]
+  ifelse(is.na(out), "rep1", out)
+}
+
+cm_annot <- metadata_tbl %>%
+  filter(study_accession == "PRJNA761997") %>%
+  mutate(
+    lineage = "Cardiomyocyte",
+    trajectory_stage = str_extract(sample_title, "Day\\s*\\d+"),
+    stage_rank = readr::parse_number(trajectory_stage),
+    replicate = parse_replicate(sample_title),
+    study_group = study_accession
+  )
+
+endo_annot <- metadata_tbl %>%
+  filter(study_accession %in% c("PRJNA816847", "PRJNA816848", "PRJNA816849")) %>%
+  filter(str_detect(sample_title, "ES-Serum|HE1-Serum|HE2-Serum")) %>%
+  mutate(
+    lineage = "Endothelial",
+    trajectory_stage = case_when(
+      str_detect(sample_title, "^ES") ~ "ES",
+      str_detect(sample_title, "HE1") ~ "HE1",
+      str_detect(sample_title, "HE2") ~ "HE2",
+      TRUE ~ sample_title
+    ),
+    stage_rank = c("ES" = 0, "HE1" = 1, "HE2" = 2)[trajectory_stage],
+    replicate = str_match(sample_title, "R(\\d+)")[, 2],
+    replicate = ifelse(is.na(replicate), parse_replicate(sample_title), paste0("R", replicate)),
+    study_group = "PRJNA816847_PRJNA816848_PRJNA816849"
+  )
+
+endoderm_annot <- metadata_tbl %>%
+  filter(study_accession == "PRJNA784930") %>%
+  filter(str_detect(sample_title, "B6")) %>%
+  mutate(
+    lineage = "Endoderm",
+    trajectory_stage = case_when(
+      str_detect(sample_title, "mEpiSC") ~ "EpiSC",
+      str_detect(sample_title, "Definitive Endoderm") ~ "Definitive Endoderm",
+      TRUE ~ sample_title
+    ),
+    stage_rank = c("EpiSC" = 0, "Definitive Endoderm" = 1)[trajectory_stage],
+    replicate = str_match(sample_title, "BioRep\\s*([A-Za-z0-9]+)")[, 2],
+    replicate = ifelse(is.na(replicate), parse_replicate(sample_title), paste0("BioRep", replicate)),
+    study_group = study_accession
+  )
+
+sample_annotation <- bind_rows(cm_annot, endo_annot, endoderm_annot) %>%
+  mutate(file_name = filename) %>%
+  mutate(
+    bw_path = file.path(DATA_DIR, file_name),
+    bw_exists = file.exists(bw_path),
+    stage_key = paste(lineage, trajectory_stage, sep = "::")
+  ) %>%
+  arrange(factor(lineage, levels = lineage_order), stage_rank, replicate)
+
+if (!all(sample_annotation$bw_exists)) {
+  missing_bw <- sample_annotation %>% filter(!bw_exists) %>% dplyr::pull(bw_path)
+  stop("Missing bigWig files for selected samples:\n", paste(missing_bw, collapse = "\n"))
+}
+
+stage_levels <- sample_annotation %>%
+  distinct(lineage, trajectory_stage, stage_rank, stage_key) %>%
+  arrange(factor(lineage, levels = lineage_order), stage_rank) %>%
+  dplyr::pull(stage_key)
+
+readr::write_csv(sample_annotation, file.path(TABLES_DIR, "sample_annotation.csv"))
+knitr::kable(sample_annotation %>% dplyr::select(lineage, trajectory_stage, replicate, study_group, file_name), caption = "Sample annotation for the lineage trajectories")
+```
+
+```{r psm-annotation-early, include=FALSE}
+parse_psm_time_hours <- function(x) {
+  case_when(
+    str_detect(x, "EpiSC") ~ 0,
+    str_detect(x, "48h") ~ 48,
+    str_detect(x, "36h") ~ 36,
+    str_detect(x, "24h") ~ 24,
+    str_detect(x, "12h") ~ 12,
+    str_detect(x, "6h") ~ 6,
+    TRUE ~ NA_real_
+  )
+}
+
+psm_annotation <- metadata_tbl %>%
+  filter(study_accession == "PRJEB41390") %>%
+  mutate(
+    file_name = filename,
+    bw_path = file.path(DATA_DIR, file_name),
+    lineage = "Presomitic mesoderm",
+    branch = case_when(
+      str_detect(sample_title, "pMsgn1-mut") ~ "pMsgn1-mut",
+      str_detect(sample_title, "Pbx1/2-DKO") ~ "Pbx1/2-DKO",
+      str_detect(sample_title, "WT") ~ "WT",
+      TRUE ~ NA_character_
+    ),
+    trajectory_stage = case_when(
+      str_detect(sample_title, "EpiSC") ~ "EpiSC",
+      !is.na(parse_psm_time_hours(sample_title)) & parse_psm_time_hours(sample_title) > 0 ~ paste0(parse_psm_time_hours(sample_title), " h"),
+      TRUE ~ sample_title
+    ),
+    stage_rank = parse_psm_time_hours(sample_title),
+    replicate = "rep1",
+    stage_key = paste(branch, trajectory_stage, sep = "::")
+  ) %>%
+  filter(!is.na(branch)) %>%
+  arrange(branch, stage_rank)
+```
+
+### Lineage note
+
+The endothelial emergence panel uses the locally available `ES / HE1 / HE2` serum samples from the same enhancer-relay system. In the metadata they span closely related accessions (`PRJNA816847`, `PRJNA816848`, `PRJNA816849`), but biologically they form the same locally available emergence series. The later `HP / HB` branch was not available as a matching local progression in this workspace, so the main figure focuses on the **supported endothelial-emergence segment**.
+
+## 5. Global C3 and C2 Peak Scores
+
+```{r c3-c2-scores}
+region_to_gr <- function(region_strings) {
+  parsed <- stringr::str_match(region_strings, "^(chr[^-]+)-(\\d+)-(\\d+)$")
+  GRanges(
+    seqnames = parsed[, 2],
+    ranges = IRanges(start = as.integer(parsed[, 3]), end = as.integer(parsed[, 4]))
+  )
+}
+
+extract_primary_gene <- function(x) {
+  xs <- strsplit(ifelse(is.na(x), "", x), "[,;|/ ]+")
+  vapply(xs, function(y) {
+    y <- y[nzchar(y)]
+    if (length(y) == 0) NA_character_ else y[1]
+  }, character(1))
+}
+
+harmonize_gene_symbols <- function(x) {
+  x <- ifelse(is.na(x), "", x)
+  out <- x
+
+  ens_idx <- grepl("^ENSMUSG", out)
+  if (any(ens_idx)) {
+    ens_map <- AnnotationDbi::mapIds(
+      orgdb,
+      keys = unique(out[ens_idx]),
+      column = "SYMBOL",
+      keytype = "ENSEMBL",
+      multiVals = "first"
+    )
+    out[ens_idx] <- ifelse(!is.na(ens_map[out[ens_idx]]) & nzchar(ens_map[out[ens_idx]]), unname(ens_map[out[ens_idx]]), out[ens_idx])
+  }
+
+  entrez_idx <- grepl("^[0-9]+$", out)
+  if (any(entrez_idx)) {
+    entrez_map <- AnnotationDbi::mapIds(
+      orgdb,
+      keys = unique(out[entrez_idx]),
+      column = "SYMBOL",
+      keytype = "ENTREZID",
+      multiVals = "first"
+    )
+    out[entrez_idx] <- ifelse(!is.na(entrez_map[out[entrez_idx]]) & nzchar(entrez_map[out[entrez_idx]]), unname(entrez_map[out[entrez_idx]]), out[entrez_idx])
+  }
+
+  out[out == ""] <- NA_character_
+  out
+}
+
+region_weighted_mean <- function(sig_gr, region_gr) {
+  if (length(sig_gr) == 0) return(NA_real_)
+  hits <- findOverlaps(sig_gr, region_gr, ignore.strand = TRUE)
+  if (length(hits) == 0) return(NA_real_)
+  sig_sub <- sig_gr[queryHits(hits)]
+  int_start <- pmax(start(sig_sub), start(region_gr)[subjectHits(hits)])
+  int_end <- pmin(end(sig_sub), end(region_gr)[subjectHits(hits)])
+  width <- pmax(0, int_end - int_start + 1)
+  if (all(width <= 0)) return(NA_real_)
+  score <- mcols(sig_sub)$score
+  sum(score * width, na.rm = TRUE) / sum(width, na.rm = TRUE)
+}
+
+mean_signal_bw_over_windows <- function(bw_path, windows_gr) {
+  sig <- tryCatch(rtracklayer::import(bw_path, which = windows_gr), error = function(e) GRanges())
+  if (length(sig) == 0) return(rep(NA_real_, length(windows_gr)))
+  out <- numeric(length(windows_gr))
+  for (k in seq_along(windows_gr)) out[k] <- region_weighted_mean(sig, windows_gr[k])
+  out
+}
+
+marker_peaks <- marker_peaks_all %>%
+  mutate(
+    region = as.character(region),
+    linked_gene = dplyr::coalesce(closest_TSS, extract_primary_gene(TSS_in_same_regulatory_region)),
+    linked_gene = harmonize_gene_symbols(linked_gene)
+  )
+
+c3_tbl <- marker_peaks %>%
+  filter(cluster == "C3") %>%
+  mutate(peak_id = paste0("C3_", seq_len(dplyr::n())))
+
+c2_tbl <- marker_peaks %>%
+  filter(cluster == "C2") %>%
+  mutate(peak_id = paste0("C2_", seq_len(dplyr::n())))
+
+c3_gr <- region_to_gr(c3_tbl$region)
+c2_gr <- region_to_gr(c2_tbl$region)
+
+quantify_peak_matrix <- function(annotation_df, peak_gr, peak_tbl) {
+  signal_rows <- vector("list", nrow(annotation_df))
+  for (i in seq_len(nrow(annotation_df))) {
+    vals <- mean_signal_bw_over_windows(annotation_df$bw_path[i], peak_gr)
+    signal_rows[[i]] <- tibble(file_name = annotation_df$file_name[i], peak_id = peak_tbl$peak_id, signal = vals)
+  }
+  long_tbl <- bind_rows(signal_rows)
+  mat <- long_tbl %>%
+    tidyr::pivot_wider(names_from = peak_id, values_from = signal) %>%
+    as.data.frame()
+  rownames(mat) <- mat$file_name
+  mat$file_name <- NULL
+  list(long = long_tbl, mat = as.matrix(mat))
+}
+
+zscore_or_zero <- function(x) {
+  x <- as.numeric(x)
+  if (all(is.na(x))) return(rep(NA_real_, length(x)))
+  s <- stats::sd(x, na.rm = TRUE)
+  if (is.na(s) || s == 0) return(rep(0, length(x)))
+  as.numeric(scale(x))
+}
+
+compute_size_factors <- function(mat) {
+  mat <- as.matrix(mat)
+  storage.mode(mat) <- "double"
+  mat[!is.finite(mat)] <- NA_real_
+  sample_medians <- matrixStats::rowMedians(mat, na.rm = TRUE)
+  pos <- sample_medians[is.finite(sample_medians) & sample_medians > 0]
+  gm <- median(pos, na.rm = TRUE)
+  if (!is.finite(gm) || gm <= 0) gm <- 1
+  sf <- sample_medians / gm
+  sf[!is.finite(sf) | sf <= 0] <- 1
+  names(sf) <- rownames(mat)
+  sf
+}
+
+all_marker_tbl <- marker_peaks %>% mutate(peak_id = paste0("ALL_", seq_len(dplyr::n())))
+all_marker_gr <- region_to_gr(all_marker_tbl$region)
+normalization_annotation <- bind_rows(
+  sample_annotation %>% dplyr::select(file_name, bw_path),
+  psm_annotation %>% dplyr::select(file_name, bw_path)
+) %>% distinct(file_name, .keep_all = TRUE)
+main_quant_cache_path <- file.path(OBJECTS_DIR, "main_c3_c2_quant_cache.rds")
+
+if (file.exists(main_quant_cache_path) && !isTRUE(getOption("force_recompute_main_quant", FALSE))) {
+  main_cache <- readRDS(main_quant_cache_path)
+  c3_long <- main_cache$c3_long
+  c2_long <- main_cache$c2_long
+  c3_mat <- main_cache$c3_mat
+  c2_mat <- main_cache$c2_mat
+  c3_mat_norm <- main_cache$c3_mat_norm
+  c2_mat_norm <- main_cache$c2_mat_norm
+  global_size_factor <- main_cache$global_size_factor
+  sample_scores <- main_cache$sample_scores
+  stage_scores <- main_cache$stage_scores
+} else {
+  c3_quant <- quantify_peak_matrix(sample_annotation, c3_gr, c3_tbl)
+  c2_quant <- quantify_peak_matrix(sample_annotation, c2_gr, c2_tbl)
+  c3_long <- c3_quant$long
+  c2_long <- c2_quant$long
+  c3_mat <- c3_quant$mat
+  c2_mat <- c2_quant$mat
+
+  all_marker_quant <- quantify_peak_matrix(normalization_annotation, all_marker_gr, all_marker_tbl)
+  global_size_factor <- compute_size_factors(all_marker_quant$mat)
+  c3_long <- c3_long %>% mutate(size_factor = global_size_factor[match(file_name, names(global_size_factor))], signal_norm = signal / size_factor)
+  c2_long <- c2_long %>% mutate(size_factor = global_size_factor[match(file_name, names(global_size_factor))], signal_norm = signal / size_factor)
+  c3_mat_norm <- sweep(c3_mat, 1, global_size_factor[rownames(c3_mat)], FUN = "/")
+  c2_mat_norm <- sweep(c2_mat, 1, global_size_factor[rownames(c2_mat)], FUN = "/")
+
+  sample_scores <- sample_annotation %>%
+    mutate(
+      size_factor = global_size_factor[match(file_name, names(global_size_factor))],
+      C3_raw = rowMeans(c3_mat, na.rm = TRUE),
+      C2_raw = rowMeans(c2_mat, na.rm = TRUE),
+      C3_norm = rowMeans(c3_mat_norm, na.rm = TRUE),
+      C2_norm = rowMeans(c2_mat_norm, na.rm = TRUE)
+    )
+}
+
+range_summary <- function(df, value_col) {
+  vals <- df[[value_col]]
+  tibble(
+    n = sum(!is.na(vals)),
+    mean = mean(vals, na.rm = TRUE),
+    ymin = min(vals, na.rm = TRUE),
+    ymax = max(vals, na.rm = TRUE)
+  )
+}
+
+smooth_binned_signal <- function(signal_vec, bin_size = 25, smooth_bp = 1000) {
+  signal_vec <- as.numeric(signal_vec)
+  if (length(signal_vec) == 0) return(signal_vec)
+  k <- max(1L, as.integer(round(smooth_bp / bin_size)))
+  if (k %% 2 == 0) k <- k + 1L
+  k <- min(k, length(signal_vec))
+  if (k <= 1) return(signal_vec)
+  kernel <- rep(1 / k, k)
+  sm <- as.numeric(stats::filter(signal_vec, kernel, sides = 2))
+  keep <- is.na(sm)
+  sm[keep] <- signal_vec[keep]
+  sm
+}
+
+extract_binned_profile_norm <- function(bw_paths, size_factors, region_gr, bin_size = 25, smooth_bp = 1000) {
+  starts <- seq(start(region_gr), end(region_gr), by = bin_size)
+  ends <- pmin(starts + bin_size - 1L, end(region_gr))
+  bins <- GRanges(seqnames = seqnames(region_gr), ranges = IRanges(start = starts, end = ends))
+  pos_tbl <- tibble(position = (start(bins) + end(bins)) / 2)
+  if (length(bw_paths) == 0) {
+    return(bind_cols(pos_tbl, signal = NA_real_))
+  }
+  sample_profiles <- purrr::map2(
+    bw_paths,
+    size_factors,
+    ~{
+      sf <- ifelse(is.na(.y) || !is.finite(.y) || .y <= 0, 1, .y)
+      mean_signal_bw_over_windows(.x, bins) / sf
+    }
+  )
+  prof_mat <- do.call(cbind, sample_profiles)
+  if (is.null(dim(prof_mat))) prof_mat <- matrix(prof_mat, ncol = 1)
+  mean_signal <- rowMeans(prof_mat, na.rm = TRUE)
+  mean_signal <- smooth_binned_signal(mean_signal, bin_size = bin_size, smooth_bp = smooth_bp)
+  bind_cols(pos_tbl, signal = mean_signal)
+}
+
+stage_scores <- sample_scores %>%
+  group_by(lineage, trajectory_stage, stage_rank, stage_key) %>%
+  group_modify(~{
+    c3s <- range_summary(.x, "C3_norm")
+    c2s <- range_summary(.x, "C2_norm")
+    tibble(
+      n = c3s$n,
+      C3_mean = c3s$mean,
+      C3_ymin = c3s$ymin,
+      C3_ymax = c3s$ymax,
+      C2_mean = c2s$mean,
+      C2_ymin = c2s$ymin,
+      C2_ymax = c2s$ymax
+    )
+  }) %>%
+  ungroup()
+
+size_factor_tbl <- tibble(file_name = names(global_size_factor), size_factor = unname(global_size_factor))
+readr::write_csv(as_tibble(c3_mat_norm, rownames = "file_name"), file.path(TABLES_DIR, "signal_matrix_C3.csv"))
+readr::write_csv(as_tibble(c2_mat_norm, rownames = "file_name"), file.path(TABLES_DIR, "signal_matrix_C2.csv"))
+readr::write_csv(sample_scores, file.path(TABLES_DIR, "sample_level_global_scores.csv"))
+readr::write_csv(stage_scores, file.path(TABLES_DIR, "stage_level_global_scores.csv"))
+readr::write_csv(size_factor_tbl, file.path(TABLES_DIR, "global_bigwig_size_factors_main_psm.csv"))
+saveRDS(c3_long, file.path(OBJECTS_DIR, "signal_matrix_C3_long.rds"))
+saveRDS(c2_long, file.path(OBJECTS_DIR, "signal_matrix_C2_long.rds"))
+saveRDS(
+  list(
+    c3_long = c3_long,
+    c2_long = c2_long,
+    c3_mat = c3_mat,
+    c2_mat = c2_mat,
+    c3_mat_norm = c3_mat_norm,
+    c2_mat_norm = c2_mat_norm,
+    global_size_factor = global_size_factor,
+    sample_scores = sample_scores,
+    stage_scores = stage_scores
+  ),
+  main_quant_cache_path
+)
+```
+
+## 6. Secondary Peak-Linked Gene Summary (C3 Marker Peak Regions Only)
+
+```{r gene-windows}
+selected_genes <- c(
+  "Nfatc1", "Notch1", "Aplnr", "Kdr", "Etv2", "Tal1", "Gata2", "Hey1",
+  "Mesp1", "Mixl1", "Snai1", "Sp5", "Foxa2", "Sox17", "Otx2", "Tnnt2", "Nkx2-5"
+)
+
+selected_peak_tbl <- c3_tbl %>%
+  filter(linked_gene %in% selected_genes)
+
+gene_signal_tbl <- c3_long %>%
+  left_join(sample_annotation %>% dplyr::select(file_name, lineage, trajectory_stage, stage_rank, stage_key, replicate), by = "file_name") %>%
+  left_join(selected_peak_tbl %>% dplyr::select(peak_id, region, linked_gene), by = "peak_id") %>%
+  filter(!is.na(linked_gene)) %>%
+  group_by(file_name, lineage, trajectory_stage, stage_rank, stage_key, replicate, gene = linked_gene) %>%
+  summarise(
+    n_linked_c3_peaks = dplyr::n(),
+    signal_norm = mean(signal_norm, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  group_by(lineage, gene) %>%
+  ungroup()
+
+readr::write_csv(gene_signal_tbl, file.path(TABLES_DIR, "signal_matrix_selected_genes.csv"))
+saveRDS(gene_signal_tbl, file.path(OBJECTS_DIR, "signal_matrix_selected_genes.rds"))
+
+selected_gene_representation <- tibble(gene = selected_genes) %>%
+  left_join(
+    c3_tbl %>%
+      dplyr::count(linked_gene, name = "n_strict_c3_peaks") %>%
+      dplyr::rename(gene = linked_gene),
+    by = "gene"
+  ) %>%
+  mutate(
+    n_strict_c3_peaks = replace_na(n_strict_c3_peaks, 0L),
+    representation = ifelse(
+      n_strict_c3_peaks > 0,
+      "C3 marker peak region(s) linked to this gene",
+      "No C3 marker peak in the marker set; omitted from secondary peak-level panel"
+    )
+  )
+
+readr::write_csv(selected_gene_representation, file.path(TABLES_DIR, "selected_gene_representation.csv"))
+```
+
+### Important interpretation note
+
+The main analysis in this notebook quantifies accessibility directly on the explicit marker-peak coordinates from `Epiblast_clusters_marker_peaks_annotated_reg_log2FC0.5.tsv`.
+
+- The main `C3` plots use **all C3 marker peak regions** from that file.
+- The `C2` contrast uses **all C2 marker peak regions** from that file.
+- The secondary selected-locus panel does **not** use gene bodies or arbitrary gene windows. It summarizes only the subset of `C3` marker peak regions linked to the indicated gene by the marker table annotation (`closest_TSS`).
+- If a requested gene has no `C3` marker peak in the marker set, it is not quantified in the secondary peak-level panel.
+
+This means loci like `Tnnt2` are now only listed in the representation table as **absent from the C3 marker set** and are not used as quantified peak-level trajectories.
+
+```{r selected-gene-representation-table}
+knitr::kable(selected_gene_representation, caption = "How each selected gene is represented using C3 marker peak regions")
+```
+
+```{r ec-core-c3-region-table}
+ec_core_peak_tbl <- tibble::tribble(
+  ~region, ~region_label, ~linked_gene_label, ~notes,
+  "chr18-80624873-80625770", "Nfatc1 | chr18:80624873-80625770", "Nfatc1", "Core EC-related C3 peak",
+  "chr17-75464938-75465788", "Rasgrp3 | chr17:75464938-75465788", "Rasgrp3", "Core EC-related C3 peak",
+  "chr2-85135748-85136685", "Aplnr peak 2 | chr2:85135748-85136685", "Aplnr", "Only Aplnr peak retained in the EC subset"
+) %>%
+  left_join(
+    c3_tbl %>%
+      dplyr::select(peak_id, region, linked_gene, avg_log2FC, p_val_adj),
+    by = "region"
+  ) %>%
+  mutate(
+    in_c3_marker_set = !is.na(peak_id),
+    linked_gene = dplyr::coalesce(linked_gene, linked_gene_label),
+    ec_related_c3_subset = TRUE
+  )
+
+if (!all(ec_core_peak_tbl$in_c3_marker_set)) {
+  stop(
+    "Some requested EC-related C3 regions are not present in the C3 marker peak set: ",
+    paste(ec_core_peak_tbl$region[!ec_core_peak_tbl$in_c3_marker_set], collapse = ", ")
+  )
+}
+
+readr::write_csv(ec_core_peak_tbl, file.path(TABLES_DIR, "ec_core_c3_peak_regions.csv"))
+knitr::kable(
+  ec_core_peak_tbl %>%
+    dplyr::select(region, region_label, linked_gene, ec_related_c3_subset, notes),
+  caption = "Exact EC-related C3 marker peak regions used in this notebook"
+)
+```
+
+```{r mesoderm-core-c3-region-table}
+mesoderm_core_peak_tbl <- tibble::tribble(
+  ~region, ~region_label, ~linked_gene_label, ~notes,
+  "chr7-79796897-79797786", "Mesp1 peak 1 | chr7:79796897-79797786", "Mesp1", "Mesoderm-related C3 peak; same gene has multiple peaks",
+  "chr7-79789070-79789932", "Mesp1 peak 2 | chr7:79789070-79789932", "Mesp1", "Mesoderm-related C3 peak; same gene has multiple peaks",
+  "chr7-79798696-79799579", "Mesp1 peak 3 | chr7:79798696-79799579", "Mesp1", "Mesoderm-related C3 peak; same gene has multiple peaks",
+  "chr2-167542978-167543777", "Snai1 | chr2:167542978-167543777", "Snai1", "Mesoderm-related C3 peak",
+  "chr1-180696875-180697652", "Mixl1 | chr1:180696875-180697652", "Mixl1", "Mesoderm-related C3 peak",
+  "chr2-70474570-70475352", "Sp5 peak 1 | chr2:70474570-70475352", "Sp5", "Mesoderm-related C3 peak; same gene has multiple peaks",
+  "chr2-70471613-70472523", "Sp5 peak 2 | chr2:70471613-70472523", "Sp5", "Mesoderm-related C3 peak; same gene has multiple peaks"
+) %>%
+  left_join(
+    c3_tbl %>%
+      dplyr::select(peak_id, region, linked_gene, avg_log2FC, p_val_adj),
+    by = "region"
+  ) %>%
+  mutate(
+    in_c3_marker_set = !is.na(peak_id),
+    linked_gene = dplyr::coalesce(linked_gene, linked_gene_label),
+    mesoderm_related_c3_subset = TRUE
+  )
+
+if (!all(mesoderm_core_peak_tbl$in_c3_marker_set)) {
+  stop(
+    "Some requested mesoderm-related C3 regions are not present in the C3 marker peak set: ",
+    paste(mesoderm_core_peak_tbl$region[!mesoderm_core_peak_tbl$in_c3_marker_set], collapse = ", ")
+  )
+}
+
+readr::write_csv(mesoderm_core_peak_tbl, file.path(TABLES_DIR, "mesoderm_core_c3_peak_regions.csv"))
+knitr::kable(
+  mesoderm_core_peak_tbl %>%
+    dplyr::select(region, region_label, linked_gene, mesoderm_related_c3_subset, notes),
+  caption = "Exact mesoderm-related C3 marker peak regions used in this notebook"
+)
+```
+
+## 7. Panel A: Global C3 Trajectory Comparison
+
+```{r panel-a}
+cm_ec_axis_map <- tribble(
+  ~lineage,          ~trajectory_stage, ~aligned_stage, ~aligned_label,
+  "Cardiomyocyte",   "Day 0",           0,              "CM D0\nEC ES",
+  "Cardiomyocyte",   "Day 3",           3,              "CM D3\nEC HE1",
+  "Cardiomyocyte",   "Day 6",           6,              "CM D6\nEC HE2",
+  "Endothelial",     "ES",              0,              "CM D0\nEC ES",
+  "Endothelial",     "HE1",             3,              "CM D3\nEC HE1",
+  "Endothelial",     "HE2",             6,              "CM D6\nEC HE2"
+)
+
+cm_ec_lineage_colors <- c("Cardiomyocyte" = "#f9766e", "Endothelial" = "#00bfc4")
+cm_ec_lineage_labels <- c("Cardiomyocyte" = "CM", "Endothelial" = "EC")
+cm_ec_psm_axis_map <- bind_rows(
+  cm_ec_axis_map,
+  tribble(
+    ~lineage,                ~trajectory_stage, ~aligned_stage, ~aligned_label,
+    "Presomitic mesoderm",   "EpiSC",           0,              "CM D0\nEC ES\nPSM EpiSC",
+    "Presomitic mesoderm",   "24 h",            3,              "CM D3\nEC HE1\nPSM 24 h",
+    "Presomitic mesoderm",   "48 h",            6,              "CM D6\nEC HE2\nPSM 48 h"
+  )
+)
+cm_ec_psm_lineage_colors <- c(cm_ec_lineage_colors, "Presomitic mesoderm" = "#4D4D4D")
+cm_ec_psm_lineage_labels <- c(cm_ec_lineage_labels, "Presomitic mesoderm" = "PSM WT")
+cm_ec_psm_breaks <- c(0, 3, 6)
+cm_ec_psm_labels <- c("CM D0\nEC ES\nPSM EpiSC", "CM D3\nEC HE1\nPSM 24 h", "CM D6\nEC HE2\nPSM 48 h")
+
+psm_overlay_annotation <- psm_annotation %>%
+  filter(branch == "WT", trajectory_stage %in% c("EpiSC", "24 h", "48 h")) %>%
+  transmute(lineage = "Presomitic mesoderm", file_name, bw_path, trajectory_stage, stage_rank, replicate)
+
+make_psm_overlay_mean_scores <- function(peak_tbl, score_name) {
+  quant_obj <- quantify_peak_matrix(psm_overlay_annotation, region_to_gr(peak_tbl$region), peak_tbl)
+  mat_norm <- sweep(quant_obj$mat, 1, global_size_factor[rownames(quant_obj$mat)], FUN = "/")
+  out_tbl <- psm_overlay_annotation %>%
+    left_join(cm_ec_psm_axis_map, by = c("lineage", "trajectory_stage"))
+  out_tbl[[score_name]] <- rowMeans(mat_norm, na.rm = TRUE)
+  out_tbl
+}
+
+psm_overlay_all_scores <- make_psm_overlay_mean_scores(c3_tbl, "C3_norm")
+psm_overlay_ec_scores <- make_psm_overlay_mean_scores(ec_core_peak_tbl, "ec_related_mean")
+psm_overlay_mesoderm_scores <- make_psm_overlay_mean_scores(mesoderm_core_peak_tbl, "mesoderm_related_mean")
+
+selected_compound_region_levels <- c(
+  "Nfatc1 | chr18:80624873-80625770",
+  "Aplnr peak 2 | chr2:85135748-85136685",
+  "Rasgrp3 | chr17:75464938-75465788",
+  "Mesp1 peak 2 | chr7:79789070-79789932",
+  "Mixl1 | chr1:180696875-180697652",
+  "Sp5 peak 1 | chr2:70474570-70475352"
+)
+
+selected_compound_peak_tbl <- bind_rows(
+  ec_core_peak_tbl %>% dplyr::select(peak_id, region, region_label),
+  mesoderm_core_peak_tbl %>% dplyr::select(peak_id, region, region_label)
+) %>%
+  filter(region_label %in% selected_compound_region_levels)
+
+selected_compound_psm_quant <- quantify_peak_matrix(psm_overlay_annotation, region_to_gr(selected_compound_peak_tbl$region), selected_compound_peak_tbl)
+selected_compound_psm_long <- selected_compound_psm_quant$long %>%
+  mutate(size_factor = global_size_factor[match(file_name, names(global_size_factor))], signal_norm = signal / size_factor) %>%
+  left_join(psm_overlay_annotation %>% dplyr::select(file_name, lineage, trajectory_stage, stage_rank, replicate), by = "file_name") %>%
+  left_join(cm_ec_psm_axis_map, by = c("lineage", "trajectory_stage")) %>%
+  left_join(selected_compound_peak_tbl, by = "peak_id")
+
+cm_ec_sample_scores <- sample_scores %>%
+  filter(
+    (lineage == "Cardiomyocyte" & stage_rank %in% c(0, 3, 6)) |
+      (lineage == "Endothelial" & trajectory_stage %in% c("ES", "HE1", "HE2"))
+  ) %>%
+  left_join(cm_ec_axis_map, by = c("lineage", "trajectory_stage")) %>%
+  filter(!is.na(aligned_stage))
+
+cm_ec_stage_scores <- cm_ec_sample_scores %>%
+  group_by(lineage, trajectory_stage, aligned_stage, aligned_label) %>%
+  group_modify(~{
+    c3s <- range_summary(.x, "C3_norm")
+    tibble(
+      n = c3s$n,
+      C3_mean = c3s$mean,
+      C3_ymin = c3s$ymin,
+      C3_ymax = c3s$ymax
+    )
+  }) %>%
+  ungroup()
+
+trajectory_delta_tbl <- cm_ec_sample_scores %>%
+  group_by(lineage, trajectory_stage, aligned_stage) %>%
+  summarise(C3_mean = mean(C3_norm, na.rm = TRUE), C2_mean = mean(C2_norm, na.rm = TRUE), .groups = "drop") %>%
+  group_by(lineage) %>%
+  arrange(aligned_stage, .by_group = TRUE) %>%
+  summarise(
+    start_stage = dplyr::first(trajectory_stage),
+    end_stage = dplyr::last(trajectory_stage),
+    C3_delta_end_vs_start = dplyr::last(C3_mean) - dplyr::first(C3_mean),
+    C2_delta_end_vs_start = dplyr::last(C2_mean) - dplyr::first(C2_mean),
+    .groups = "drop"
+  )
+
+readr::write_csv(trajectory_delta_tbl, file.path(TABLES_DIR, "trajectory_direction_summary.csv"))
+
+panelA <- ggplot() +
+  geom_line(
+    data = cm_ec_sample_scores,
+    aes(x = aligned_stage, y = C3_norm, group = interaction(lineage, replicate), color = lineage),
+    linewidth = 0.45,
+    alpha = 0.35
+  ) +
+  geom_point(
+    data = cm_ec_sample_scores,
+    aes(x = aligned_stage, y = C3_norm, color = lineage),
+    size = 1.4,
+    alpha = 0.55
+  ) +
+  geom_linerange(
+    data = cm_ec_stage_scores %>% filter(n > 1),
+    aes(x = aligned_stage, ymin = C3_ymin, ymax = C3_ymax, color = lineage),
+    linewidth = 1.1,
+    alpha = 0.22
+  ) +
+  geom_line(
+    data = cm_ec_stage_scores,
+    aes(x = aligned_stage, y = C3_mean, group = lineage, color = lineage),
+    linewidth = 1.45
+  ) +
+  geom_point(
+    data = cm_ec_stage_scores,
+    aes(x = aligned_stage, y = C3_mean, color = lineage),
+    size = 2.8
+  ) +
+  scale_color_manual(values = cm_ec_lineage_colors, labels = cm_ec_lineage_labels) +
+  scale_x_continuous(
+    breaks = c(0, 3, 6),
+    labels = c("CM D0\nEC ES", "CM D3\nEC HE1", "CM D6\nEC HE2")
+  ) +
+  labs(
+    title = "Panel A. C3 marker accessibility across CM and EC differentiation",
+    subtitle = "All C3 marker peaks. Thin lines = replicates; thick line = stage mean; range bar = min-max across replicates",
+    x = NULL,
+    y = "Globally normalized mean C3 accessibility"
+  ) +
+  theme_classic(base_size = 9) +
+  theme(legend.position = "top", axis.text.x = element_text(size = 8))
+
+fig_panelA_pdf <- file.path(FIGURES_DIR, "main_trajectory_plot.pdf")
+fig_panelA_png <- file.path(FIGURES_DIR, "main_trajectory_plot.png")
+ggsave(fig_panelA_pdf, panelA, width = 3, height = 3)
+ggsave(fig_panelA_png, panelA, width = 3, height = 3, dpi = 400)
+knitr::include_graphics(fig_panelA_png)
+```
+
+### Interpretation
+
+This is the core developmental comparison. The question is whether `C3` rises along endothelial emergence, overlaps partly with cardiac differentiation, and remains low or diverges in endoderm.
+
+## 7A. Cardiomyocyte Normalization QC
+
+```{r cm-normalization-qc}
+cm_qc_tbl <- sample_scores %>%
+  filter(lineage == "Cardiomyocyte", stage_rank %in% c(0, 3, 6)) %>%
+  group_by(trajectory_stage, stage_rank) %>%
+  summarise(
+    raw_mean = mean(C3_raw, na.rm = TRUE),
+    normalized_mean = mean(C3_norm, na.rm = TRUE),
+    mean_size_factor = mean(size_factor, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  arrange(stage_rank)
+
+readr::write_csv(cm_qc_tbl, file.path(TABLES_DIR, "cardiomyocyte_c3_normalization_qc.csv"))
+
+cm_qc_long <- cm_qc_tbl %>%
+  pivot_longer(cols = c(raw_mean, normalized_mean, mean_size_factor), names_to = "metric", values_to = "value") %>%
+  mutate(
+    metric = factor(
+      metric,
+      levels = c("raw_mean", "normalized_mean", "mean_size_factor"),
+      labels = c("Raw mean C3 marker accessibility", "Normalized mean C3 marker accessibility", "Mean size factor")
+    )
+  )
+
+cm_qc_plot <- ggplot(cm_qc_long, aes(x = stage_rank, y = value)) +
+  geom_line(linewidth = 0.9, color = "#3A3A3A") +
+  geom_point(size = 2.2, color = "#3A3A3A") +
+  facet_wrap(~metric, scales = "free_y", ncol = 1) +
+  scale_x_continuous(
+    breaks = cm_qc_tbl$stage_rank,
+    labels = cm_qc_tbl$trajectory_stage
+  ) +
+  labs(
+    title = "Cardiomyocyte C3 marker normalization QC",
+    subtitle = "Day 4 is already high in the raw C3 marker means, but the current library-size normalization amplifies it further because the day 4 size factor is unusually low",
+    x = NULL,
+    y = NULL
+  ) +
+  theme_classic(base_size = 9) +
+  theme(axis.text.x = element_text(angle = 35, hjust = 1), strip.text = element_text(face = "bold"))
+
+fig_cm_qc_pdf <- file.path(FIGURES_DIR, "cardiomyocyte_c3_normalization_qc.pdf")
+fig_cm_qc_png <- file.path(FIGURES_DIR, "cardiomyocyte_c3_normalization_qc.png")
+ggsave(fig_cm_qc_pdf, cm_qc_plot, width = 6.2, height = 5.4)
+ggsave(fig_cm_qc_png, cm_qc_plot, width = 6.2, height = 5.4, dpi = 400)
+knitr::include_graphics(fig_cm_qc_png)
+```
+
+## 8. Panel B: C3 Marker Peak Regions Linked to Selected Genes
+
+```{r panel-b}
+genes_panelB <- selected_gene_representation %>%
+  filter(n_strict_c3_peaks > 0) %>%
+  pull(gene)
+gene_cm_ec <- gene_signal_tbl %>%
+  filter(
+    gene %in% genes_panelB,
+    (lineage == "Cardiomyocyte" & stage_rank %in% c(0, 3, 6)) |
+      (lineage == "Endothelial" & trajectory_stage %in% c("ES", "HE1", "HE2"))
+  ) %>%
+  left_join(cm_ec_axis_map, by = c("lineage", "trajectory_stage")) %>%
+  filter(!is.na(aligned_stage))
+
+gene_stage_summary <- gene_cm_ec %>%
+  filter(gene %in% genes_panelB) %>%
+  group_by(lineage, gene, trajectory_stage, aligned_stage, aligned_label) %>%
+  group_modify(~range_summary(.x, "signal_norm")) %>%
+  ungroup() %>%
+  dplyr::rename(mean_signal = mean)
+
+readr::write_csv(gene_stage_summary, file.path(TABLES_DIR, "gene_stage_summary.csv"))
+
+panelB <- ggplot() +
+  geom_line(
+    data = gene_cm_ec,
+    aes(x = aligned_stage, y = signal_norm, group = interaction(lineage, replicate), color = lineage),
+    linewidth = 0.35,
+    alpha = 0.30
+  ) +
+  geom_point(
+    data = gene_cm_ec,
+    aes(x = aligned_stage, y = signal_norm, color = lineage),
+    size = 0.9,
+    alpha = 0.45
+  ) +
+  geom_linerange(
+    data = gene_stage_summary %>% filter(n > 1),
+    aes(x = aligned_stage, ymin = ymin, ymax = ymax, color = lineage),
+    linewidth = 0.9,
+    alpha = 0.22
+  ) +
+  geom_line(
+    data = gene_stage_summary,
+    aes(x = aligned_stage, y = mean_signal, group = lineage, color = lineage),
+    linewidth = 1.1
+  ) +
+  geom_point(
+    data = gene_stage_summary,
+    aes(x = aligned_stage, y = mean_signal, color = lineage),
+    size = 1.8
+  ) +
+  facet_wrap(~gene, ncol = 3, scales = "free_y") +
+  scale_color_manual(values = cm_ec_lineage_colors, labels = cm_ec_lineage_labels) +
+  scale_x_continuous(
+    breaks = c(0, 3, 6),
+    labels = c("CM D0\nEC ES", "CM D3\nEC HE1", "CM D6\nEC HE2")
+  ) +
+  labs(
+    title = "Panel B. C3 marker peak regions linked to selected genes across CM and EC differentiation",
+    subtitle = "Only exact C3 marker peak regions linked to these genes are summarized here; these are accessibility values over annotated C3 regions, not gene expression",
+    x = NULL,
+    y = "Mean normalized accessibility of linked C3 marker peak regions"
+  ) +
+  theme_classic(base_size = 9) +
+  theme(legend.position = "top", strip.text = element_text(face = "bold"), axis.text.x = element_text(size = 8))
+
+fig_panelB_pdf <- file.path(FIGURES_DIR, "loci_trajectory_plot.pdf")
+fig_panelB_png <- file.path(FIGURES_DIR, "loci_trajectory_plot.png")
+ggsave(fig_panelB_pdf, panelB, width = 7.2, height = 7.0)
+ggsave(fig_panelB_png, panelB, width = 7.2, height = 7.0, dpi = 400)
+knitr::include_graphics(fig_panelB_png)
+```
+
+## 8A. EC-Related C3 Marker Peaks Across CM and EC Differentiation
+
+```{r panel-b-ec-related}
+ec_related_signal_tbl <- c3_long %>%
+  left_join(sample_annotation %>% dplyr::select(file_name, lineage, trajectory_stage, stage_rank, replicate), by = "file_name") %>%
+  left_join(ec_core_peak_tbl %>% dplyr::select(peak_id, region, region_label, linked_gene), by = "peak_id") %>%
+  filter(
+    !is.na(region),
+    (lineage == "Cardiomyocyte" & stage_rank %in% c(0, 3, 6)) |
+      (lineage == "Endothelial" & trajectory_stage %in% c("ES", "HE1", "HE2"))
+  ) %>%
+  left_join(cm_ec_axis_map, by = c("lineage", "trajectory_stage")) %>%
+  filter(!is.na(aligned_stage)) %>%
+  group_by(file_name, lineage, trajectory_stage, aligned_stage, aligned_label, replicate) %>%
+  summarise(ec_related_mean = mean(signal_norm, na.rm = TRUE), .groups = "drop") %>%
+  bind_rows(psm_overlay_ec_scores %>% dplyr::select(file_name, lineage, trajectory_stage, aligned_stage, aligned_label, replicate, ec_related_mean))
+
+ec_related_stage_tbl <- ec_related_signal_tbl %>%
+  group_by(lineage, trajectory_stage, aligned_stage, aligned_label) %>%
+  group_modify(~range_summary(.x, "ec_related_mean")) %>%
+  ungroup() %>%
+  dplyr::rename(mean_signal = mean)
+
+readr::write_csv(ec_related_signal_tbl, file.path(TABLES_DIR, "ec_related_c3_marker_peak_scores.csv"))
+
+p_ec_related <- ggplot(ec_related_signal_tbl, aes(x = aligned_stage, y = ec_related_mean, color = lineage, group = interaction(lineage, replicate))) +
+  geom_line(linewidth = 0.45, alpha = 0.35) +
+  geom_point(size = 1.2, alpha = 0.55) +
+  geom_linerange(
+    data = ec_related_stage_tbl %>% filter(n > 1),
+    aes(x = aligned_stage, ymin = ymin, ymax = ymax, color = lineage),
+    linewidth = 0.95,
+    alpha = 0.20,
+    inherit.aes = FALSE
+  ) +
+  geom_line(
+    data = ec_related_stage_tbl,
+    aes(x = aligned_stage, y = mean_signal, group = lineage, color = lineage),
+    linewidth = 1.4,
+    inherit.aes = FALSE
+  ) +
+  geom_point(
+    data = ec_related_stage_tbl,
+    aes(x = aligned_stage, y = mean_signal, color = lineage),
+    size = 2.2,
+    inherit.aes = FALSE
+  ) +
+  scale_color_manual(values = cm_ec_psm_lineage_colors, labels = cm_ec_psm_lineage_labels) +
+  scale_x_continuous(
+    breaks = cm_ec_psm_breaks,
+    labels = cm_ec_psm_labels
+  ) +
+  labs(
+    title = "EC-related C3 marker peaks across CM, EC, and WT presomitic differentiation",
+    subtitle = "Regions linked to Nfatc1, Rasgrp3, and Aplnr peak 2; values are accessibility over C3 marker regions, not gene expression",
+    x = NULL,
+    y = "Mean normalized accessibility"
+  ) +
+  theme_classic(base_size = 9) +
+  theme(legend.position = "top", axis.text.x = element_text(size = 8))
+
+fig_ec_related_pdf <- file.path(FIGURES_DIR, "ec_related_c3_marker_peak_plot.pdf")
+fig_ec_related_png <- file.path(FIGURES_DIR, "ec_related_c3_marker_peak_plot.png")
+ggsave(fig_ec_related_pdf, p_ec_related, width = 3, height = 3)
+ggsave(fig_ec_related_png, p_ec_related, width = 3, height = 3, dpi = 400)
+knitr::include_graphics(fig_ec_related_png)
+```
+
+## 8B. Mesoderm-Related C3 Marker Peaks Across CM and EC Differentiation
+
+```{r panel-b-mesoderm-related}
+mesoderm_related_signal_tbl <- c3_long %>%
+  left_join(sample_annotation %>% dplyr::select(file_name, lineage, trajectory_stage, stage_rank, replicate), by = "file_name") %>%
+  left_join(mesoderm_core_peak_tbl %>% dplyr::select(peak_id, region, region_label, linked_gene), by = "peak_id") %>%
+  filter(
+    !is.na(region),
+    (lineage == "Cardiomyocyte" & stage_rank %in% c(0, 3, 6)) |
+      (lineage == "Endothelial" & trajectory_stage %in% c("ES", "HE1", "HE2"))
+  ) %>%
+  left_join(cm_ec_axis_map, by = c("lineage", "trajectory_stage")) %>%
+  filter(!is.na(aligned_stage)) %>%
+  group_by(file_name, lineage, trajectory_stage, aligned_stage, aligned_label, replicate) %>%
+  summarise(mesoderm_related_mean = mean(signal_norm, na.rm = TRUE), .groups = "drop") %>%
+  bind_rows(psm_overlay_mesoderm_scores %>% dplyr::select(file_name, lineage, trajectory_stage, aligned_stage, aligned_label, replicate, mesoderm_related_mean))
+
+mesoderm_related_stage_tbl <- mesoderm_related_signal_tbl %>%
+  group_by(lineage, trajectory_stage, aligned_stage, aligned_label) %>%
+  group_modify(~range_summary(.x, "mesoderm_related_mean")) %>%
+  ungroup() %>%
+  dplyr::rename(mean_signal = mean)
+
+readr::write_csv(mesoderm_related_signal_tbl, file.path(TABLES_DIR, "mesoderm_related_c3_marker_peak_scores.csv"))
+
+p_mesoderm_related <- ggplot(mesoderm_related_signal_tbl, aes(x = aligned_stage, y = mesoderm_related_mean, color = lineage, group = interaction(lineage, replicate))) +
+  geom_line(linewidth = 0.45, alpha = 0.35) +
+  geom_point(size = 1.2, alpha = 0.55) +
+  geom_linerange(
+    data = mesoderm_related_stage_tbl %>% filter(n > 1),
+    aes(x = aligned_stage, ymin = ymin, ymax = ymax, color = lineage),
+    linewidth = 0.95,
+    alpha = 0.20,
+    inherit.aes = FALSE
+  ) +
+  geom_line(
+    data = mesoderm_related_stage_tbl,
+    aes(x = aligned_stage, y = mean_signal, group = lineage, color = lineage),
+    linewidth = 1.4,
+    inherit.aes = FALSE
+  ) +
+  geom_point(
+    data = mesoderm_related_stage_tbl,
+    aes(x = aligned_stage, y = mean_signal, color = lineage),
+    size = 2.2,
+    inherit.aes = FALSE
+  ) +
+  scale_color_manual(values = cm_ec_psm_lineage_colors, labels = cm_ec_psm_lineage_labels) +
+  scale_x_continuous(
+    breaks = cm_ec_psm_breaks,
+    labels = cm_ec_psm_labels
+  ) +
+  labs(
+    title = "Mesoderm-related C3 marker peaks across CM, EC, and WT presomitic differentiation",
+    subtitle = "Regions linked to Mesp1, Snai1, Mixl1, and Sp5; values are accessibility over C3 marker regions, not gene expression",
+    x = NULL,
+    y = "Mean normalized accessibility"
+  ) +
+  theme_classic(base_size = 9) +
+  theme(legend.position = "top", axis.text.x = element_text(size = 8))
+
+fig_mesoderm_related_pdf <- file.path(FIGURES_DIR, "mesoderm_related_c3_marker_peak_plot.pdf")
+fig_mesoderm_related_png <- file.path(FIGURES_DIR, "mesoderm_related_c3_marker_peak_plot.png")
+ggsave(fig_mesoderm_related_pdf, p_mesoderm_related, width = 3, height = 3)
+ggsave(fig_mesoderm_related_png, p_mesoderm_related, width = 3, height = 3, dpi = 400)
+knitr::include_graphics(fig_mesoderm_related_png)
+```
+
+## 8C. Individual EC-Related C3 Peak Trajectories
+
+```{r panel-b-ec-individual-peaks}
+ec_region_signal_tbl <- c3_long %>%
+  left_join(sample_annotation %>% dplyr::select(file_name, lineage, trajectory_stage, stage_rank, replicate), by = "file_name") %>%
+  left_join(ec_core_peak_tbl %>% dplyr::select(peak_id, region, region_label), by = "peak_id") %>%
+  filter(
+    !is.na(region),
+    (lineage == "Cardiomyocyte" & stage_rank %in% c(0, 3, 6)) |
+      (lineage == "Endothelial" & trajectory_stage %in% c("ES", "HE1", "HE2"))
+  ) %>%
+  left_join(cm_ec_axis_map, by = c("lineage", "trajectory_stage")) %>%
+  filter(!is.na(aligned_stage))
+
+ec_region_stage_tbl <- ec_region_signal_tbl %>%
+  group_by(region_label, lineage, trajectory_stage, aligned_stage, aligned_label) %>%
+  group_modify(~range_summary(.x, "signal_norm")) %>%
+  ungroup() %>%
+  dplyr::rename(mean_signal = mean)
+
+readr::write_csv(ec_region_signal_tbl, file.path(TABLES_DIR, "ec_related_c3_peak_region_trajectories.csv"))
+
+ec_region_plot <- ggplot(ec_region_signal_tbl, aes(x = aligned_stage, y = signal_norm, color = lineage, group = interaction(lineage, replicate))) +
+  geom_line(linewidth = 0.38, alpha = 0.32) +
+  geom_point(size = 0.95, alpha = 0.48) +
+  geom_linerange(
+    data = ec_region_stage_tbl %>% filter(n > 1),
+    aes(x = aligned_stage, ymin = ymin, ymax = ymax, color = lineage),
+    linewidth = 0.85,
+    alpha = 0.18,
+    inherit.aes = FALSE
+  ) +
+  geom_line(
+    data = ec_region_stage_tbl,
+    aes(x = aligned_stage, y = mean_signal, group = lineage, color = lineage),
+    linewidth = 1.15,
+    inherit.aes = FALSE
+  ) +
+  geom_point(
+    data = ec_region_stage_tbl,
+    aes(x = aligned_stage, y = mean_signal, color = lineage),
+    size = 1.7,
+    inherit.aes = FALSE
+  ) +
+  facet_wrap(~region_label, ncol = 2, scales = "free_y") +
+  scale_color_manual(values = cm_ec_lineage_colors, labels = cm_ec_lineage_labels) +
+  scale_x_continuous(
+    breaks = c(0, 3, 6),
+    labels = c("CM D0\nEC ES", "CM D3\nEC HE1", "CM D6\nEC HE2")
+  ) +
+  labs(
+    title = "Individual EC-related C3 peak trajectories across CM and EC differentiation",
+    subtitle = "Each facet is one exact C3 marker region; labels include genomic coordinates",
+    x = NULL,
+    y = "Normalized accessibility"
+  ) +
+  theme_classic(base_size = 8.5) +
+  theme(legend.position = "top", strip.text = element_text(face = "bold", size = 7), axis.text.x = element_text(size = 7))
+
+fig_ec_regions_pdf <- file.path(FIGURES_DIR, "ec_related_c3_peak_region_trajectories.pdf")
+fig_ec_regions_png <- file.path(FIGURES_DIR, "ec_related_c3_peak_region_trajectories.png")
+ggsave(fig_ec_regions_pdf, ec_region_plot, width = 4, height = 3)
+ggsave(fig_ec_regions_png, ec_region_plot, width = 4, height = 3, dpi = 400)
+knitr::include_graphics(fig_ec_regions_png)
+```
+
+## 8D. Individual Mesoderm-Related C3 Peak Trajectories
+
+```{r panel-b-mesoderm-individual-peaks}
+mesoderm_region_signal_tbl <- c3_long %>%
+  left_join(sample_annotation %>% dplyr::select(file_name, lineage, trajectory_stage, stage_rank, replicate), by = "file_name") %>%
+  left_join(mesoderm_core_peak_tbl %>% dplyr::select(peak_id, region, region_label), by = "peak_id") %>%
+  filter(
+    !is.na(region),
+    (lineage == "Cardiomyocyte" & stage_rank %in% c(0, 3, 6)) |
+      (lineage == "Endothelial" & trajectory_stage %in% c("ES", "HE1", "HE2"))
+  ) %>%
+  left_join(cm_ec_axis_map, by = c("lineage", "trajectory_stage")) %>%
+  filter(!is.na(aligned_stage))
+
+mesoderm_region_stage_tbl <- mesoderm_region_signal_tbl %>%
+  group_by(region_label, lineage, trajectory_stage, aligned_stage, aligned_label) %>%
+  group_modify(~range_summary(.x, "signal_norm")) %>%
+  ungroup() %>%
+  dplyr::rename(mean_signal = mean)
+
+readr::write_csv(mesoderm_region_signal_tbl, file.path(TABLES_DIR, "mesoderm_related_c3_peak_region_trajectories.csv"))
+
+mesoderm_region_plot <- ggplot(mesoderm_region_signal_tbl, aes(x = aligned_stage, y = signal_norm, color = lineage, group = interaction(lineage, replicate))) +
+  geom_line(linewidth = 0.38, alpha = 0.32) +
+  geom_point(size = 0.95, alpha = 0.48) +
+  geom_linerange(
+    data = mesoderm_region_stage_tbl %>% filter(n > 1),
+    aes(x = aligned_stage, ymin = ymin, ymax = ymax, color = lineage),
+    linewidth = 0.85,
+    alpha = 0.18,
+    inherit.aes = FALSE
+  ) +
+  geom_line(
+    data = mesoderm_region_stage_tbl,
+    aes(x = aligned_stage, y = mean_signal, group = lineage, color = lineage),
+    linewidth = 1.15,
+    inherit.aes = FALSE
+  ) +
+  geom_point(
+    data = mesoderm_region_stage_tbl,
+    aes(x = aligned_stage, y = mean_signal, color = lineage),
+    size = 1.7,
+    inherit.aes = FALSE
+  ) +
+  facet_wrap(~region_label, ncol = 2, scales = "free_y") +
+  scale_color_manual(values = cm_ec_lineage_colors, labels = cm_ec_lineage_labels) +
+  scale_x_continuous(
+    breaks = c(0, 3, 6),
+    labels = c("CM D0\nEC ES", "CM D3\nEC HE1", "CM D6\nEC HE2")
+  ) +
+  labs(
+    title = "Individual mesoderm-related C3 peak trajectories across CM and EC differentiation",
+    subtitle = "Each facet is one exact C3 marker region; labels include genomic coordinates",
+    x = NULL,
+    y = "Normalized accessibility"
+  ) +
+  theme_classic(base_size = 8.5) +
+  theme(legend.position = "top", strip.text = element_text(face = "bold", size = 7), axis.text.x = element_text(size = 7))
+
+fig_meso_regions_pdf <- file.path(FIGURES_DIR, "mesoderm_related_c3_peak_region_trajectories.pdf")
+fig_meso_regions_png <- file.path(FIGURES_DIR, "mesoderm_related_c3_peak_region_trajectories.png")
+ggsave(fig_meso_regions_pdf, mesoderm_region_plot, width = 4, height = 6.0)
+ggsave(fig_meso_regions_png, mesoderm_region_plot, width = 4, height = 6.0, dpi = 400)
+knitr::include_graphics(fig_meso_regions_png)
+```
+
+## 8E. Compact 2x3 Peak-Trajectory Panel
+
+```{r selected-peak-trajectory-compound}
+selected_peak_regions_tbl <- bind_rows(
+  ec_region_signal_tbl,
+  mesoderm_region_signal_tbl,
+  selected_compound_psm_long
+) %>%
+  filter(region_label %in% selected_compound_region_levels) %>%
+  mutate(
+    region_label = factor(region_label, levels = selected_compound_region_levels),
+    lineage = factor(lineage, levels = c("Cardiomyocyte", "Endothelial", "Presomitic mesoderm"))
+  )
+
+selected_peak_stage_tbl <- selected_peak_regions_tbl %>%
+  group_by(region_label, lineage, aligned_stage, aligned_label) %>%
+  group_modify(~range_summary(.x, "signal_norm")) %>%
+  ungroup() %>%
+  dplyr::rename(mean_signal = mean)
+
+selected_peak_labeller <- c(
+  "Nfatc1 | chr18:80624873-80625770" = "italic('Nfatc1')~' | chr18:80624873-80625770'",
+  "Aplnr peak 2 | chr2:85135748-85136685" = "italic('Aplnr')~' | chr2:85135748-85136685'",
+  "Rasgrp3 | chr17:75464938-75465788" = "italic('Rasgrp3')~' | chr17:75464938-75465788'",
+  "Mesp1 peak 2 | chr7:79789070-79789932" = "italic('Mesp1')~' | chr7:79789070-79789932'",
+  "Mixl1 | chr1:180696875-180697652" = "italic('Mixl1')~' | chr1:180696875-180697652'",
+  "Sp5 peak 1 | chr2:70474570-70475352" = "italic('Sp5')~' | chr2:70474570-70475352'"
+)
+
+selected_peak_trajectory_compound <- ggplot(
+  selected_peak_regions_tbl,
+  aes(x = aligned_stage, y = signal_norm, color = lineage, group = interaction(lineage, replicate))
+) +
+  geom_line(linewidth = 0.38, alpha = 0.34) +
+  geom_point(size = 0.9, alpha = 0.5) +
+  geom_linerange(
+    data = selected_peak_stage_tbl %>% filter(n > 1),
+    aes(x = aligned_stage, ymin = ymin, ymax = ymax, color = lineage),
+    linewidth = 0.75,
+    alpha = 0.16,
+    inherit.aes = FALSE
+  ) +
+  geom_line(
+    data = selected_peak_stage_tbl,
+    aes(x = aligned_stage, y = mean_signal, color = lineage, group = lineage),
+    linewidth = 0.95,
+    inherit.aes = FALSE
+  ) +
+  geom_point(
+    data = selected_peak_stage_tbl,
+    aes(x = aligned_stage, y = mean_signal, color = lineage),
+    size = 1.45,
+    inherit.aes = FALSE
+  ) +
+  facet_wrap(~region_label, ncol = 2, scales = "free_y", labeller = as_labeller(selected_peak_labeller, label_parsed)) +
+  scale_color_manual(values = cm_ec_psm_lineage_colors, labels = cm_ec_psm_lineage_labels) +
+  scale_x_continuous(
+    breaks = cm_ec_psm_breaks,
+    labels = cm_ec_psm_labels
+  ) +
+  labs(
+    title = "Selected C3 peak trajectories across the matched CM/EC/PSM comparison",
+    subtitle = "Six representative peak regions shown on the shared CM day / EC stage / WT presomitic axis",
+    x = NULL,
+    y = "Normalized accessibility"
+  ) +
+  theme_classic(base_size = 7.6) +
+  theme(
+    text = element_text(family = "Arial"),
+    plot.title = element_text(size = 8.2, face = "bold"),
+    plot.subtitle = element_text(size = 6.7),
+    axis.title.y = element_text(size = 7.5),
+    axis.text.x = element_text(size = 6.2, lineheight = 0.88),
+    axis.text.y = element_text(size = 6.3),
+    strip.text = element_text(size = 7.4),
+    legend.position = "top",
+    legend.title = element_blank(),
+    legend.text = element_text(size = 6.7),
+    panel.spacing = unit(0.7, "lines")
+  )
+
+fig_selected_peak_compound_png <- file.path(FIGURES_DIR, "selected_ec_mesoderm_peak_trajectories_2x3.png")
+fig_selected_peak_compound_pdf <- file.path(FIGURES_DIR, "selected_ec_mesoderm_peak_trajectories_2x3.pdf")
+fig_selected_peak_compound_svg <- file.path(FIGURES_DIR, "selected_ec_mesoderm_peak_trajectories_2x3.svg")
+ggsave(fig_selected_peak_compound_png, selected_peak_trajectory_compound, width = 2.9, height = 3.9, dpi = 400)
+ggsave(
+  fig_selected_peak_compound_pdf,
+  selected_peak_trajectory_compound + theme(text = element_text(family = "Helvetica")),
+  width = 2.9,
+  height = 3.9,
+  device = grDevices::pdf
+)
+ggsave(
+  fig_selected_peak_compound_svg,
+  selected_peak_trajectory_compound,
+  width = 2.9,
+  height = 3.9,
+  device = svglite::svglite
+)
+knitr::include_graphics(fig_selected_peak_compound_png)
+```
+
+## 9. Panel C: Heatmap Across Ordered Lineage Trajectories
+
+```{r panel-c}
+heatmap_rows <- gene_stage_summary %>%
+  mutate(column_id = paste(ifelse(lineage == "Cardiomyocyte", "CM", "EC"), trajectory_stage, sep = "::")) %>%
+  dplyr::select(gene, column_id, mean_signal) %>%
+  pivot_wider(names_from = column_id, values_from = mean_signal) %>%
+  as.data.frame()
+rownames(heatmap_rows) <- heatmap_rows$gene
+heatmap_rows$gene <- NULL
+heatmap_mat <- as.matrix(heatmap_rows)
+heatmap_column_order <- c("CM::Day 0", "EC::ES", "CM::Day 3", "EC::HE1", "CM::Day 6", "EC::HE2")
+heatmap_mat <- heatmap_mat[, heatmap_column_order[heatmap_column_order %in% colnames(heatmap_mat)], drop = FALSE]
+heatmap_mat <- heatmap_mat[genes_panelB[genes_panelB %in% rownames(heatmap_mat)], , drop = FALSE]
+heatmap_mat <- t(apply(heatmap_mat, 1, zscore_or_zero))
+heatmap_mat[!is.finite(heatmap_mat)] <- 0
+
+ha <- ComplexHeatmap::Heatmap(
+  heatmap_mat,
+  name = "z",
+  col = circlize::colorRamp2(c(-2, 0, 2), c("#2166AC", "white", "#B2182B")),
+  cluster_rows = FALSE,
+  cluster_columns = FALSE,
+  column_names_rot = 45,
+  row_names_gp = grid::gpar(fontface = "italic"),
+  column_title = "Ordered lineage trajectories",
+  heatmap_legend_param = list(title = "Scaled signal")
+)
+
+fig_heat_pdf <- file.path(FIGURES_DIR, "heatmap.pdf")
+fig_heat_png <- file.path(FIGURES_DIR, "heatmap.png")
+pdf(fig_heat_pdf, width = 5.8, height = 4.0)
+ComplexHeatmap::draw(ha)
+dev.off()
+png(fig_heat_png, width = 1850, height = 1280, res = 320)
+ComplexHeatmap::draw(ha)
+dev.off()
+knitr::include_graphics(fig_heat_png)
+```
+
+## 10. Panel D: C2 Contrast for Endoderm
+
+```{r panel-d}
+panelD <- ggplot() +
+  geom_line(
+    data = sample_scores,
+    aes(x = factor(stage_key, levels = stage_levels), y = C2_norm, group = interaction(lineage, replicate), color = lineage),
+    linewidth = 0.45,
+    alpha = 0.35
+  ) +
+  geom_point(
+    data = sample_scores,
+    aes(x = factor(stage_key, levels = stage_levels), y = C2_norm, color = lineage),
+    size = 1.4,
+    alpha = 0.55
+  ) +
+  geom_linerange(
+    data = stage_scores %>% filter(n > 1),
+    aes(x = factor(stage_key, levels = stage_levels), ymin = C2_ymin, ymax = C2_ymax, color = lineage),
+    linewidth = 1.1,
+    alpha = 0.22
+  ) +
+  geom_line(
+    data = stage_scores,
+    aes(x = factor(stage_key, levels = stage_levels), y = C2_mean, group = lineage, color = lineage),
+    linewidth = 1.45
+  ) +
+  geom_point(
+    data = stage_scores,
+    aes(x = factor(stage_key, levels = stage_levels), y = C2_mean, color = lineage),
+    size = 2.8
+  ) +
+  facet_wrap(~lineage, scales = "free_x", nrow = 1) +
+  scale_color_manual(values = lineage_colors) +
+  scale_x_discrete(labels = function(x) sub("^.*::", "", x)) +
+  labs(
+    title = "Panel D. C2 contrast trajectory",
+    subtitle = "C2 should favor endoderm relative to the C3 pattern",
+    x = NULL,
+    y = "Globally normalized mean C2 accessibility"
+  ) +
+  theme_classic(base_size = 9.5) +
+  theme(legend.position = "none", strip.text = element_text(face = "bold"), axis.text.x = element_text(angle = 35, hjust = 1))
+
+fig_panelD_pdf <- file.path(FIGURES_DIR, "endoderm_C2_contrast.pdf")
+fig_panelD_png <- file.path(FIGURES_DIR, "endoderm_C2_contrast.png")
+ggsave(fig_panelD_pdf, panelD, width = 5, height = 3)
+ggsave(fig_panelD_png, panelD, width = 5, height = 3, dpi = 400)
+knitr::include_graphics(fig_panelD_png)
+```
+
+## 11. C3 Marker-Peak Subsets and All-Peak Results
+
+```{r c3-subsets}
+ec_core_regions <- ec_core_peak_tbl$region
+mesoderm_core_regions <- mesoderm_core_peak_tbl$region
+
+c3_subset_tbl <- c3_tbl %>%
+  mutate(
+    c3_subset = case_when(
+      region %in% ec_core_regions ~ "EC-related C3 marker peaks",
+      region %in% mesoderm_core_regions ~ "Mesoderm-related C3 peaks",
+      TRUE ~ "Other C3 marker peaks"
+    )
+  )
+
+c3_subset_scores <- c3_long %>%
+  left_join(sample_annotation %>% dplyr::select(file_name, lineage, trajectory_stage, stage_rank, replicate, stage_key), by = "file_name") %>%
+  left_join(c3_subset_tbl %>% dplyr::select(peak_id, region, linked_gene, c3_subset), by = "peak_id") %>%
+  group_by(lineage, c3_subset, file_name, trajectory_stage, stage_rank, replicate, stage_key) %>%
+  summarise(subset_mean_norm = mean(signal_norm, na.rm = TRUE), .groups = "drop") %>%
+  ungroup()
+
+c3_subset_stage_scores <- c3_subset_scores %>%
+  group_by(lineage, c3_subset, trajectory_stage, stage_rank, stage_key) %>%
+  group_modify(~range_summary(.x, "subset_mean_norm")) %>%
+  ungroup() %>%
+  dplyr::rename(mean_norm = mean)
+
+readr::write_csv(c3_subset_tbl, file.path(TABLES_DIR, "c3_peak_subset_annotation.csv"))
+readr::write_csv(c3_subset_scores, file.path(TABLES_DIR, "c3_subset_sample_scores.csv"))
+readr::write_csv(c3_subset_stage_scores, file.path(TABLES_DIR, "c3_subset_stage_scores.csv"))
+
+subset_plot <- ggplot() +
+  geom_line(
+    data = c3_subset_scores,
+    aes(x = factor(stage_key, levels = stage_levels), y = subset_mean_norm, group = interaction(lineage, replicate), color = lineage),
+    linewidth = 0.40,
+    alpha = 0.30
+  ) +
+  geom_linerange(
+    data = c3_subset_stage_scores %>% filter(n > 1),
+    aes(x = factor(stage_key, levels = stage_levels), ymin = ymin, ymax = ymax, color = lineage),
+    linewidth = 1,
+    alpha = 0.20
+  ) +
+  geom_line(
+    data = c3_subset_stage_scores,
+    aes(x = factor(stage_key, levels = stage_levels), y = mean_norm, group = lineage, color = lineage),
+    linewidth = 1.25
+  ) +
+  geom_point(
+    data = c3_subset_stage_scores,
+    aes(x = factor(stage_key, levels = stage_levels), y = mean_norm, color = lineage),
+    size = 2.2
+  ) +
+  facet_grid(c3_subset ~ lineage, scales = "free_x") +
+  scale_color_manual(values = lineage_colors) +
+  scale_x_discrete(labels = function(x) sub("^.*::", "", x)) +
+  labs(
+    title = "C3 subsets reveal whether endothelial- and mesoderm-linked peaks behave differently from the rest of C3",
+    subtitle = "Absolute normalized accessibility over exact C3 marker regions only; EC subset = Nfatc1/Rasgrp3/Aplnr peak 2 peaks, mesoderm subset = Mesp1/Snai1/Mixl1/Sp5 peaks",
+    x = NULL,
+    y = "Mean normalized accessibility"
+  ) +
+  theme_classic(base_size = 9) +
+  theme(legend.position = "none", strip.text = element_text(face = "bold"), axis.text.x = element_text(angle = 35, hjust = 1))
+
+fig_subset_pdf <- file.path(FIGURES_DIR, "c3_subset_trajectory_plot.pdf")
+fig_subset_png <- file.path(FIGURES_DIR, "c3_subset_trajectory_plot.png")
+ggsave(fig_subset_pdf, subset_plot, width = 8.4, height = 7.2)
+ggsave(fig_subset_png, subset_plot, width = 8.4, height = 7.2, dpi = 400)
+knitr::include_graphics(fig_subset_png)
+```
+
+```{r c3-all-peak-results}
+c3_lineage_peak_tbl <- c3_long %>%
+  left_join(sample_annotation %>% dplyr::select(file_name, lineage, trajectory_stage, stage_rank), by = "file_name") %>%
+  left_join(c3_subset_tbl %>% dplyr::select(peak_id, region, linked_gene, avg_log2FC, p_val_adj, c3_subset), by = "peak_id")
+
+lineage_peak_results <- c3_lineage_peak_tbl %>%
+  group_by(lineage, peak_id, region, linked_gene, avg_log2FC, p_val_adj, c3_subset) %>%
+  group_modify(~{
+    start_rank <- min(.x$stage_rank, na.rm = TRUE)
+    end_rank <- max(.x$stage_rank, na.rm = TRUE)
+    start_stage <- .x$trajectory_stage[which.min(.x$stage_rank)][1]
+    end_stage <- .x$trajectory_stage[which.max(.x$stage_rank)][1]
+    start_vals <- .x$signal_norm[.x$stage_rank == start_rank]
+    end_vals <- .x$signal_norm[.x$stage_rank == end_rank]
+    p_value <- NA_real_
+    test_status <- "descriptive_only"
+    if (sum(!is.na(start_vals)) >= 2 && sum(!is.na(end_vals)) >= 2 && start_stage != end_stage) {
+      tt <- tryCatch(stats::t.test(end_vals, start_vals), error = function(e) NULL)
+      if (!is.null(tt)) {
+        p_value <- tt$p.value
+        test_status <- "tested"
+      }
+    }
+    tibble(
+      start_stage = start_stage,
+      end_stage = end_stage,
+      start_mean = mean(start_vals, na.rm = TRUE),
+      end_mean = mean(end_vals, na.rm = TRUE),
+      delta_end_vs_start = mean(end_vals, na.rm = TRUE) - mean(start_vals, na.rm = TRUE),
+      p_value = p_value,
+      test_status = test_status
+    )
+  }) %>%
+  ungroup() %>%
+  group_by(lineage) %>%
+  mutate(p_adj = p.adjust(p_value, method = "BH")) %>%
+  ungroup() %>%
+  arrange(lineage, p_adj, desc(abs(delta_end_vs_start)))
+
+readr::write_csv(lineage_peak_results, file.path(TABLES_DIR, "all_c3_marker_peak_results_main_lineages.csv"))
+
+top_peak_preview <- lineage_peak_results %>%
+  filter(test_status == "tested") %>%
+  group_by(lineage) %>%
+  dplyr::slice_min(order_by = p_adj, n = 12, with_ties = FALSE) %>%
+  ungroup()
+
+knitr::kable(
+  top_peak_preview %>% dplyr::select(lineage, peak_id, linked_gene, start_stage, end_stage, delta_end_vs_start, p_adj, c3_subset),
+  caption = "Top C3 marker-peak changes from start to end within each main lineage"
+)
+```
+
+## 12. Presomitic Mesoderm Progression Reinstated
+
+```{r psm-trajectory}
+psm_c3_quant <- quantify_peak_matrix(psm_annotation, c3_gr, c3_tbl)
+psm_c3_long <- psm_c3_quant$long %>% mutate(size_factor = global_size_factor[match(file_name, names(global_size_factor))], signal_norm = signal / size_factor)
+psm_c3_mat <- psm_c3_quant$mat
+psm_c3_mat_norm <- sweep(psm_c3_mat, 1, global_size_factor[rownames(psm_c3_mat)], FUN = "/")
+psm_ec_mat_norm <- psm_c3_mat_norm[, ec_core_peak_tbl$peak_id, drop = FALSE]
+psm_mesoderm_mat_norm <- psm_c3_mat_norm[, mesoderm_core_peak_tbl$peak_id, drop = FALSE]
+
+psm_scores <- psm_annotation %>%
+  mutate(
+    size_factor = global_size_factor[match(file_name, names(global_size_factor))],
+    C3_raw = rowMeans(psm_c3_mat, na.rm = TRUE),
+    C3_norm = rowMeans(psm_c3_mat_norm, na.rm = TRUE),
+    EC_C3_norm = rowMeans(psm_ec_mat_norm, na.rm = TRUE),
+    Mesoderm_C3_norm = rowMeans(psm_mesoderm_mat_norm, na.rm = TRUE)
+  )
+
+psm_stage_scores <- psm_scores %>%
+  group_by(branch, trajectory_stage, stage_rank, stage_key) %>%
+  group_modify(~range_summary(.x, "C3_norm")) %>%
+  ungroup() %>%
+  dplyr::rename(C3_mean = mean)
+
+psm_peak_results <- psm_c3_long %>%
+  left_join(psm_annotation %>% dplyr::select(file_name, branch, trajectory_stage, stage_rank), by = "file_name") %>%
+  left_join(c3_subset_tbl %>% dplyr::select(peak_id, region, linked_gene, avg_log2FC, p_val_adj, c3_subset), by = "peak_id") %>%
+  group_by(branch, peak_id, region, linked_gene, avg_log2FC, p_val_adj, c3_subset) %>%
+  summarise(
+    start_stage = trajectory_stage[which.min(stage_rank)][1],
+    end_stage = trajectory_stage[which.max(stage_rank)][1],
+    start_mean = mean(signal_norm[stage_rank == min(stage_rank, na.rm = TRUE)], na.rm = TRUE),
+    end_mean = mean(signal_norm[stage_rank == max(stage_rank, na.rm = TRUE)], na.rm = TRUE),
+    delta_end_vs_start = end_mean - start_mean,
+    .groups = "drop"
+  ) %>%
+  arrange(branch, desc(abs(delta_end_vs_start)))
+
+readr::write_csv(psm_annotation, file.path(TABLES_DIR, "psm_sample_annotation.csv"))
+readr::write_csv(psm_scores, file.path(TABLES_DIR, "psm_global_c3_scores.csv"))
+readr::write_csv(psm_peak_results, file.path(TABLES_DIR, "all_c3_marker_peak_results_psm_descriptive.csv"))
+readr::write_csv(
+  bind_rows(
+    psm_scores %>% transmute(file_name, branch, trajectory_stage, stage_rank, replicate, metric_group = "All C3 marker peaks", score = C3_norm),
+    psm_scores %>% transmute(file_name, branch, trajectory_stage, stage_rank, replicate, metric_group = "EC-related C3 marker peaks", score = EC_C3_norm),
+    psm_scores %>% transmute(file_name, branch, trajectory_stage, stage_rank, replicate, metric_group = "Mesoderm-related C3 marker peaks", score = Mesoderm_C3_norm)
+  ),
+  file.path(TABLES_DIR, "psm_peak_group_scores.csv")
+)
+
+psm_colors <- c("WT" = "#4D4D4D", "Pbx1/2-DKO" = "#B2478C", "pMsgn1-mut" = "#78A641")
+make_psm_plot <- function(score_col, plot_title, file_stub) {
+  stage_tbl <- psm_scores %>%
+    group_by(branch, trajectory_stage, stage_rank, stage_key) %>%
+    group_modify(~range_summary(.x, score_col)) %>%
+    ungroup() %>%
+    dplyr::rename(mean_score = mean)
+
+  plot_obj <- ggplot() +
+    geom_line(
+      data = psm_scores,
+      aes(x = stage_rank, y = .data[[score_col]], color = branch, group = branch),
+      linewidth = 0.75,
+      alpha = 0.85
+    ) +
+    geom_point(
+      data = psm_scores,
+      aes(x = stage_rank, y = .data[[score_col]], color = branch),
+      size = 1.9
+    ) +
+    geom_linerange(
+      data = stage_tbl %>% filter(n > 1),
+      aes(x = stage_rank, ymin = ymin, ymax = ymax, color = branch),
+      linewidth = 0.6,
+      alpha = 0.22
+    ) +
+    scale_color_manual(values = psm_colors) +
+    scale_x_continuous(
+      breaks = c(0, 6, 12, 24, 36, 48),
+      labels = c("EpiSC", "6 h", "12 h", "24 h", "36 h", "48 h")
+    ) +
+    labs(
+      title = plot_title,
+      x = NULL,
+      y = "Globally normalized mean accessibility"
+    ) +
+    theme_classic(base_size = 8.5) +
+    theme(
+      axis.text.x = element_text(angle = 35, hjust = 1, size = 7),
+      plot.title = element_text(size = 8, face = "bold")
+    )
+
+  fig_pdf <- file.path(FIGURES_DIR, paste0(file_stub, ".pdf"))
+  fig_png <- file.path(FIGURES_DIR, paste0(file_stub, ".png"))
+  fig_svg <- file.path(FIGURES_DIR, paste0(file_stub, ".svg"))
+  ggsave(fig_pdf, plot_obj, width = 3.5, height = 2.6, device = grDevices::pdf)
+  ggsave(fig_png, plot_obj, width = 3.5, height = 2.6, dpi = 400)
+  ggsave(fig_svg, plot_obj, width = 3.5, height = 2.6, device = svglite::svglite)
+  list(plot = plot_obj, fig_png = fig_png, stage_tbl = stage_tbl)
+}
+
+psm_all_out <- make_psm_plot("C3_norm", "Presomitic mesoderm progression using all C3 marker peaks", "psm_c3_progression_plot")
+psm_ec_out <- make_psm_plot("EC_C3_norm", "Presomitic mesoderm progression using EC-related C3 marker peaks", "psm_ec_related_c3_progression_plot")
+psm_mesoderm_out <- make_psm_plot("Mesoderm_C3_norm", "Presomitic mesoderm progression using mesoderm-related C3 marker peaks", "psm_mesoderm_related_c3_progression_plot")
+
+psm_combined_plot <- (psm_all_out$plot / psm_ec_out$plot / psm_mesoderm_out$plot) +
+  patchwork::plot_layout(ncol = 1, guides = "collect") &
+  theme(legend.position = "top")
+
+fig_psm_combined_pdf <- file.path(FIGURES_DIR, "psm_peak_group_progression_panels.pdf")
+fig_psm_combined_png <- file.path(FIGURES_DIR, "psm_peak_group_progression_panels.png")
+fig_psm_combined_svg <- file.path(FIGURES_DIR, "psm_peak_group_progression_panels.svg")
+ggsave(fig_psm_combined_pdf, psm_combined_plot, width = 3.8, height = 7.2, device = grDevices::pdf)
+ggsave(fig_psm_combined_png, psm_combined_plot, width = 3.8, height = 7.2, dpi = 400)
+ggsave(fig_psm_combined_svg, psm_combined_plot, width = 3.8, height = 7.2, device = svglite::svglite)
+
+compact_psm_theme <- theme(
+  legend.position = "none",
+  axis.title = element_blank(),
+  plot.title = element_blank(),
+  axis.text.x = element_text(angle = 0, hjust = 0.5, size = 7.5),
+  axis.text.y = element_text(size = 7.5),
+  plot.margin = margin(1.5, 2.5, 1.5, 2.5)
+)
+
+psm_paneld_plot <- (
+  (psm_all_out$plot + compact_psm_theme) /
+  (psm_mesoderm_out$plot + compact_psm_theme) /
+  (psm_ec_out$plot + compact_psm_theme)
+) +
+  patchwork::plot_layout(ncol = 1, heights = c(1, 1, 1)) +
+  patchwork::plot_annotation(
+    title = "Pre-somitic",
+    theme = theme(
+      plot.title = element_text(size = 9, face = "bold", hjust = 0.5),
+      plot.margin = margin(0, 0, 0, 0)
+    )
+  )
+
+fig_psm_paneld_pdf <- file.path(FIGURES_DIR, "psm_peak_group_progression_panels_panelD.pdf")
+fig_psm_paneld_png <- file.path(FIGURES_DIR, "psm_peak_group_progression_panels_panelD.png")
+fig_psm_paneld_svg <- file.path(FIGURES_DIR, "psm_peak_group_progression_panels_panelD.svg")
+ggsave(fig_psm_paneld_pdf, psm_paneld_plot, width = 1.95, height = 4.45, device = grDevices::pdf)
+ggsave(fig_psm_paneld_png, psm_paneld_plot, width = 1.95, height = 4.45, dpi = 400)
+ggsave(fig_psm_paneld_svg, psm_paneld_plot, width = 1.95, height = 4.45, device = svglite::svglite)
+
+knitr::include_graphics(fig_psm_combined_png)
+```
+
+## 13. Other Candidate Progressions and Contrasts Found in the Metadata
+
+```{r extra-candidates-discovery}
+candidate_progression_tbl <- metadata_tbl %>%
+  mutate(search_text = str_to_lower(paste(study_title, experiment_title, sample_title, cell_state, perturbation))) %>%
+  filter(str_detect(search_text, "mesoderm|presomitic|msgn1|pbx|cardiac|cardiomyocyte|definitive endoderm|endoderm|endothelial|hemogenic|he1|he2|etv2|tal1|kdr")) %>%
+  dplyr::count(study_accession, study_title, sort = TRUE, name = "n_samples")
+
+readr::write_csv(candidate_progression_tbl, file.path(TABLES_DIR, "candidate_progression_studies_from_metadata.csv"))
+knitr::kable(candidate_progression_tbl, caption = "Other candidate developmental studies discovered automatically from the metadata")
+```
+
+```{r extra-candidates-plots}
+extra_annotations <- bind_rows(
+  metadata_tbl %>%
+    filter(study_accession == "PRJNA631414") %>%
+    mutate(
+      cohort = case_when(
+        str_detect(sample_title, "normalBMP4") ~ "Cardiac progenitor BMP4 series | normal BMP4",
+        str_detect(sample_title, "highBMP4") ~ "Cardiac progenitor BMP4 series | high BMP4",
+        TRUE ~ "Cardiac progenitor BMP4 series"
+      ),
+      file_name = filename,
+      bw_path = file.path(DATA_DIR, file_name),
+      branch = case_when(
+        str_detect(sample_title, "BrmKO") & str_detect(sample_title, "normalBMP4") ~ "BRM KO normal BMP4",
+        str_detect(sample_title, "BrmKO") & str_detect(sample_title, "highBMP4") ~ "BRM KO high BMP4",
+        str_detect(sample_title, "WT_D") & str_detect(sample_title, "normalBMP4") ~ "WT normal BMP4",
+        str_detect(sample_title, "WT_D") & str_detect(sample_title, "highBMP4") ~ "WT high BMP4",
+        TRUE ~ NA_character_
+      ),
+      stage_rank = readr::parse_number(str_extract(sample_title, "D\\d+")),
+      trajectory_stage = paste0("D", stage_rank),
+      replicate = paste0("Rep", str_match(sample_title, "Rep(\\d+)")[, 2])
+    ) %>%
+    filter(!is.na(branch)),
+  metadata_tbl %>%
+    filter(study_accession %in% c("PRJNA835072", "PRJNA835073")) %>%
+    mutate(
+      cohort = "HE1/HE2 treatment endothelial series",
+      file_name = filename,
+      bw_path = file.path(DATA_DIR, file_name),
+      branch = str_replace(sample_title, "-HE[12]$", ""),
+      branch = ifelse(branch == "All", "All cytokines", branch),
+      stage_rank = ifelse(str_detect(sample_title, "HE1"), 1, 2),
+      trajectory_stage = ifelse(stage_rank == 1, "HE1", "HE2"),
+      replicate = "rep1"
+    )
+) %>%
+  filter(file.exists(bw_path)) %>%
+  mutate(
+    stage_key = paste0("s", sprintf("%02d", stage_rank), "::", trajectory_stage),
+    stage_plot_id = paste(cohort, stage_key, sep = "||")
+  )
+
+extra_cache_path <- file.path(OBJECTS_DIR, "extra_candidate_quant_cache_v2.rds")
+extra_cache_legacy_path <- file.path(OBJECTS_DIR, "extra_candidate_quant_cache.rds")
+if (file.exists(extra_cache_path) && !isTRUE(getOption("force_recompute_extra_quant", FALSE))) {
+  extra_cache <- readRDS(extra_cache_path)
+  extra_annotations <- extra_cache$extra_annotations
+  extra_scores <- extra_cache$extra_scores
+  extra_condition_stats <- extra_cache$extra_condition_stats
+  extra_size_factor <- extra_cache$extra_size_factor
+} else {
+  if (file.exists(extra_cache_legacy_path)) {
+    legacy_extra_cache <- readRDS(extra_cache_legacy_path)
+    extra_size_factor <- legacy_extra_cache$extra_size_factor
+    extra_size_factor <- extra_size_factor[extra_annotations$file_name]
+    names(extra_size_factor) <- extra_annotations$file_name
+    extra_size_factor[!is.finite(extra_size_factor) | extra_size_factor <= 0] <- 1
+  } else {
+    extra_all_quant <- quantify_peak_matrix(extra_annotations, all_marker_gr, all_marker_tbl)
+    extra_size_factor <- compute_size_factors(extra_all_quant$mat)
+  }
+  extra_c3_quant <- quantify_peak_matrix(extra_annotations, c3_gr, c3_tbl)
+  extra_c3_mat_norm <- sweep(extra_c3_quant$mat, 1, extra_size_factor[rownames(extra_c3_quant$mat)], FUN = "/")
+  extra_ec_mat_norm <- extra_c3_mat_norm[, ec_core_peak_tbl$peak_id, drop = FALSE]
+  extra_mesoderm_mat_norm <- extra_c3_mat_norm[, mesoderm_core_peak_tbl$peak_id, drop = FALSE]
+  extra_scores <- extra_annotations %>%
+    mutate(
+      size_factor = extra_size_factor[match(file_name, names(extra_size_factor))],
+      C3_norm = rowMeans(extra_c3_mat_norm, na.rm = TRUE),
+      EC_C3_norm = rowMeans(extra_ec_mat_norm, na.rm = TRUE),
+      Mesoderm_C3_norm = rowMeans(extra_mesoderm_mat_norm, na.rm = TRUE)
+    )
+
+  extra_condition_stats <- bind_rows(
+    extra_scores %>%
+      transmute(cohort, branch, trajectory_stage, stage_rank, metric_group = "All C3 marker peaks", score = C3_norm),
+    extra_scores %>%
+      transmute(cohort, branch, trajectory_stage, stage_rank, metric_group = "EC-related C3 marker peaks", score = EC_C3_norm),
+    extra_scores %>%
+      transmute(cohort, branch, trajectory_stage, stage_rank, metric_group = "Mesoderm-related C3 marker peaks", score = Mesoderm_C3_norm)
+  ) %>%
+    group_by(metric_group, cohort, trajectory_stage) %>%
+    group_modify(~{
+      branches <- unique(.x$branch)
+      if (length(branches) < 2) {
+        return(tibble())
+      }
+      comparisons <- combn(sort(branches), 2, simplify = FALSE)
+      bind_rows(lapply(comparisons, function(pair) {
+        x <- .x %>% filter(branch == pair[1]) %>% pull(score)
+        y <- .x %>% filter(branch == pair[2]) %>% pull(score)
+        p_value <- if (length(x) >= 2 && length(y) >= 2) {
+          tryCatch(t.test(x, y)$p.value, error = function(e) NA_real_)
+        } else {
+          NA_real_
+        }
+        tibble(
+          branch_1 = pair[1],
+          branch_2 = pair[2],
+          n_1 = length(x),
+          n_2 = length(y),
+          mean_1 = mean(x, na.rm = TRUE),
+          mean_2 = mean(y, na.rm = TRUE),
+          delta_mean = mean(y, na.rm = TRUE) - mean(x, na.rm = TRUE),
+          p_value = p_value,
+          test_note = if (length(x) >= 2 && length(y) >= 2) "Welch t-test" else "no_replicate_support"
+        )
+      }))
+    }) %>%
+    ungroup() %>%
+    group_by(metric_group, cohort) %>%
+    mutate(p_value_adj = p.adjust(p_value, method = "BH")) %>%
+    ungroup()
+
+  saveRDS(
+    list(
+      extra_annotations = extra_annotations,
+      extra_scores = extra_scores,
+      extra_condition_stats = extra_condition_stats,
+      extra_size_factor = extra_size_factor
+    ),
+    extra_cache_path
+  )
+}
+
+readr::write_csv(extra_annotations, file.path(TABLES_DIR, "extra_candidate_sample_annotation.csv"))
+readr::write_csv(extra_scores, file.path(TABLES_DIR, "extra_candidate_c3_scores.csv"))
+readr::write_csv(extra_scores %>% dplyr::select(-size_factor), file.path(TABLES_DIR, "extra_candidate_peak_group_scores.csv"))
+readr::write_csv(extra_condition_stats, file.path(TABLES_DIR, "extra_candidate_condition_stats.csv"))
+readr::write_csv(extra_condition_stats %>% filter(metric_group == "All C3 marker peaks"), file.path(TABLES_DIR, "extra_candidate_condition_stats_all_c3.csv"))
+readr::write_csv(extra_condition_stats %>% filter(metric_group == "EC-related C3 marker peaks"), file.path(TABLES_DIR, "extra_candidate_condition_stats_ec_related.csv"))
+readr::write_csv(extra_condition_stats %>% filter(metric_group == "Mesoderm-related C3 marker peaks"), file.path(TABLES_DIR, "extra_candidate_condition_stats_mesoderm_related.csv"))
+readr::write_csv(tibble(file_name = names(extra_size_factor), size_factor = unname(extra_size_factor)), file.path(TABLES_DIR, "global_bigwig_size_factors_extra_candidates.csv"))
+
+extra_scores <- extra_scores %>%
+  group_by(cohort) %>%
+  mutate(
+    x_idx = match(
+      stage_plot_id,
+      unique(stage_plot_id[order(stage_rank, trajectory_stage)])
+    )
+  ) %>%
+  ungroup()
+
+extra_branch_colors <- c(
+  "WT normal BMP4" = "#c43c39",
+  "BRM KO normal BMP4" = "#5f6f82",
+  "WT high BMP4" = "#ef6a5b",
+  "BRM KO high BMP4" = "#7a5195",
+  "All cytokines" = "#d95f02",
+  "BMP4" = "#7570b3",
+  "IL3" = "#66a61e",
+  "IL6" = "#e7298a",
+  "VEGF" = "#a6761d"
+)
+
+extra_metric_specs <- tribble(
+  ~metric_group, ~score_col, ~file_stub, ~display_title,
+  "All C3 marker peaks", "C3_norm", "all_c3", "All C3 marker peaks",
+  "EC-related C3 marker peaks", "EC_C3_norm", "ec_related", "EC-related C3 marker peaks",
+  "Mesoderm-related C3 marker peaks", "Mesoderm_C3_norm", "mesoderm_related", "Mesoderm-related C3 marker peaks"
+)
+
+make_extra_candidate_plot <- function(metric_group, score_col, display_title, file_stub) {
+  plot_scores <- extra_scores %>%
+    transmute(
+      cohort,
+      branch,
+      replicate,
+      trajectory_stage,
+      stage_rank,
+      stage_plot_id,
+      x_idx,
+      score = .data[[score_col]]
+    )
+
+  plot_stage <- plot_scores %>%
+    group_by(cohort, branch, trajectory_stage, stage_rank, stage_plot_id, x_idx) %>%
+    group_modify(~range_summary(.x, "score")) %>%
+    ungroup() %>%
+    dplyr::rename(mean_norm = mean)
+
+  cohort_plots <- lapply(unique(plot_scores$cohort), function(this_cohort) {
+    cohort_scores <- plot_scores %>% filter(cohort == this_cohort)
+    cohort_stage <- plot_stage %>% filter(cohort == this_cohort)
+    stage_labels <- cohort_scores %>%
+      distinct(stage_plot_id, x_idx, trajectory_stage) %>%
+      arrange(x_idx) %>%
+      pull(trajectory_stage)
+    branch_levels <- cohort_scores %>%
+      distinct(branch) %>%
+      arrange(branch) %>%
+      pull(branch)
+
+    ggplot() +
+      geom_line(
+        data = cohort_scores,
+        aes(x = x_idx, y = score, group = interaction(branch, replicate), color = branch),
+        linewidth = 0.35,
+        alpha = 0.35
+      ) +
+      geom_point(
+        data = cohort_scores,
+        aes(x = x_idx, y = score, color = branch),
+        size = 1.0,
+        alpha = 0.7
+      ) +
+      geom_linerange(
+        data = cohort_stage %>% filter(n > 1),
+        aes(x = x_idx, ymin = ymin, ymax = ymax, color = branch),
+        linewidth = 0.65,
+        alpha = 0.22
+      ) +
+      geom_line(
+        data = cohort_stage,
+        aes(x = x_idx, y = mean_norm, group = branch, color = branch),
+        linewidth = 0.9
+      ) +
+      geom_point(
+        data = cohort_stage,
+        aes(x = x_idx, y = mean_norm, color = branch),
+        size = 1.4
+      ) +
+      scale_color_manual(values = extra_branch_colors[branch_levels], breaks = branch_levels, drop = FALSE) +
+      scale_x_continuous(
+        breaks = seq_along(stage_labels),
+        labels = stage_labels,
+        expand = ggplot2::expansion(mult = c(0.01, 0.02))
+      ) +
+      scale_y_continuous(expand = ggplot2::expansion(mult = c(0.08, 0.08))) +
+      labs(title = this_cohort, x = NULL, y = NULL, color = NULL) +
+      theme_classic(base_size = 7.2) +
+      theme(
+        plot.title = element_text(face = "bold", size = 7.2),
+        axis.text.x = element_text(angle = 35, hjust = 1, size = 6.8),
+        axis.text.y = element_text(size = 6.8),
+        legend.position = "bottom",
+        legend.text = element_text(size = 6.4),
+        legend.key.size = grid::unit(8, "pt"),
+        plot.margin = margin(3, 4, 3, 4)
+      )
+  })
+
+  combined_plot <- patchwork::wrap_plots(cohort_plots, ncol = 3) +
+    patchwork::plot_annotation(
+      title = display_title,
+      subtitle = "Condition means are shown as thick lines; thin lines show replicate-level trajectories",
+      theme = theme(
+        plot.title = element_text(size = 8.4, face = "bold"),
+        plot.subtitle = element_text(size = 7.0)
+      )
+    ) +
+    patchwork::plot_layout(guides = "collect") &
+    theme(legend.position = "bottom")
+
+  fig_pdf <- file.path(FIGURES_DIR, paste0("other_candidate_trajectory_plots_", file_stub, ".pdf"))
+  fig_png <- file.path(FIGURES_DIR, paste0("other_candidate_trajectory_plots_", file_stub, ".png"))
+  fig_svg <- file.path(FIGURES_DIR, paste0("other_candidate_trajectory_plots_", file_stub, ".svg"))
+  ggsave(fig_pdf, combined_plot, width = 3.4, height = 1.8, device = grDevices::pdf)
+  ggsave(fig_png, combined_plot, width = 3.4, height = 1.8, dpi = 400)
+  ggsave(fig_svg, combined_plot, width = 3.4, height = 1.8, device = svglite::svglite)
+
+  stats_tbl <- extra_condition_stats %>%
+    filter(metric_group == !!metric_group) %>%
+    mutate(
+      mean_1 = round(mean_1, 4),
+      mean_2 = round(mean_2, 4),
+      delta_mean = round(delta_mean, 4),
+      p_value = signif(p_value, 3),
+      p_value_adj = signif(p_value_adj, 3)
+    ) %>%
+    arrange(cohort, trajectory_stage, branch_1, branch_2)
+
+  list(fig_png = fig_png, stats_tbl = stats_tbl)
+}
+
+extra_outputs <- purrr::pmap(extra_metric_specs, make_extra_candidate_plot)
+
+knitr::include_graphics(extra_outputs[[1]]$fig_png)
+knitr::kable(extra_outputs[[1]]$stats_tbl, caption = "Condition-comparison statistics for the additional studies using all C3 marker peaks")
+
+knitr::include_graphics(extra_outputs[[2]]$fig_png)
+knitr::kable(extra_outputs[[2]]$stats_tbl, caption = "Condition-comparison statistics for the additional studies using the EC-related C3 marker peak subset")
+
+knitr::include_graphics(extra_outputs[[3]]$fig_png)
+knitr::kable(extra_outputs[[3]]$stats_tbl, caption = "Condition-comparison statistics for the additional studies using the mesoderm-related C3 marker peak subset")
+```
+
+## 14. Expanded All-C3 Comparison Including Presomitic Mesoderm
+
+```{r expanded-c3-comparison}
+expanded_global_annotation <- bind_rows(
+  sample_annotation %>%
+    filter(lineage != "Cardiomyocyte" | stage_rank %in% c(0, 3, 6)) %>%
+    transmute(
+      lineage_family = lineage,
+      subtype = lineage,
+      file_name,
+      bw_path,
+      trajectory_stage,
+      stage_rank,
+      replicate
+    ),
+  psm_annotation %>%
+    transmute(
+      lineage_family = "Presomitic mesoderm",
+      subtype = paste0("PSM ", branch),
+      file_name,
+      bw_path,
+      trajectory_stage,
+      stage_rank,
+      replicate
+    )
+) %>%
+  mutate(
+    subtype = factor(subtype, levels = c("Cardiomyocyte", "Endothelial", "Endoderm", "PSM WT", "PSM Pbx1/2-DKO", "PSM pMsgn1-mut"))
+  )
+
+expanded_cache_path <- file.path(OBJECTS_DIR, "expanded_c3_quant_cache.rds")
+if (file.exists(expanded_cache_path) && !isTRUE(getOption("force_recompute_expanded_quant", FALSE))) {
+  expanded_cache <- readRDS(expanded_cache_path)
+  expanded_global_annotation <- expanded_cache$expanded_global_annotation
+  expanded_c3_mat_norm <- expanded_cache$expanded_c3_mat_norm
+  expanded_scores <- expanded_cache$expanded_scores
+  expanded_stage_scores <- expanded_cache$expanded_stage_scores
+} else {
+  expanded_c3_quant <- quantify_peak_matrix(expanded_global_annotation, c3_gr, c3_tbl)
+  expanded_c3_mat <- expanded_c3_quant$mat
+  expanded_c3_mat_norm <- sweep(expanded_c3_mat, 1, global_size_factor[rownames(expanded_c3_mat)], FUN = "/")
+  expanded_scores <- expanded_global_annotation %>%
+    mutate(
+      size_factor = global_size_factor[match(file_name, names(global_size_factor))],
+      C3_norm = rowMeans(expanded_c3_mat_norm, na.rm = TRUE)
+    )
+
+  expanded_stage_scores <- expanded_scores %>%
+    group_by(lineage_family, subtype, trajectory_stage, stage_rank) %>%
+    group_modify(~range_summary(.x, "C3_norm")) %>%
+    ungroup() %>%
+    dplyr::rename(mean_norm = mean)
+
+  saveRDS(
+    list(
+      expanded_global_annotation = expanded_global_annotation,
+      expanded_c3_mat_norm = expanded_c3_mat_norm,
+      expanded_scores = expanded_scores,
+      expanded_stage_scores = expanded_stage_scores
+    ),
+    expanded_cache_path
+  )
+}
+
+expanded_colors <- c(
+  "Cardiomyocyte" = "#f9766e",
+  "Endothelial" = "#00bfc4",
+  "Endoderm" = "#7CAE00",
+  "PSM WT" = "#4D4D4D",
+  "PSM Pbx1/2-DKO" = "#B2478C",
+  "PSM pMsgn1-mut" = "#78A641"
+)
+
+expanded_plot <- ggplot(expanded_scores, aes(x = stage_rank, y = C3_norm, color = subtype, group = interaction(subtype, replicate))) +
+  geom_line(linewidth = 0.45, alpha = 0.32) +
+  geom_point(size = 1.2, alpha = 0.55) +
+  geom_linerange(
+    data = expanded_stage_scores %>% filter(n > 1),
+    aes(x = stage_rank, ymin = ymin, ymax = ymax, color = subtype),
+    linewidth = 0.95,
+    alpha = 0.20,
+    inherit.aes = FALSE
+  ) +
+  geom_line(
+    data = expanded_stage_scores,
+    aes(x = stage_rank, y = mean_norm, group = subtype, color = subtype),
+    linewidth = 1.35,
+    inherit.aes = FALSE
+  ) +
+  geom_point(
+    data = expanded_stage_scores,
+    aes(x = stage_rank, y = mean_norm, color = subtype),
+    size = 2.2,
+    inherit.aes = FALSE
+  ) +
+  facet_wrap(~subtype, scales = "free_x", ncol = 3) +
+  scale_color_manual(values = expanded_colors) +
+  scale_x_continuous(
+    breaks = c(0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 15, 24, 36, 48),
+    labels = c("0", "1", "2", "3", "4", "5", "6", "7", "8", "10", "12", "15", "24", "36", "48")
+  ) +
+  labs(
+    title = "Expanded trajectory comparison using all C3 marker peaks",
+    subtitle = "Thin lines = replicates; thick lines = stage means; CM is restricted to Day 0/3/6 so it matches the main comparison panels",
+    x = "Biological time within each subtype (day for CM, hour for PSM, ordered stage rank otherwise)",
+    y = "Globally normalized mean C3 accessibility"
+  ) +
+  theme_classic(base_size = 9) +
+  theme(legend.position = "none", strip.text = element_text(face = "bold"))
+
+fig_expanded_pdf <- file.path(FIGURES_DIR, "expanded_c3_trajectory_plot_with_psm.pdf")
+fig_expanded_png <- file.path(FIGURES_DIR, "expanded_c3_trajectory_plot_with_psm.png")
+ggsave(fig_expanded_pdf, expanded_plot, width = 5, height = 4)
+ggsave(fig_expanded_png, expanded_plot, width = 5, height = 4, dpi = 400)
+knitr::include_graphics(fig_expanded_png)
+```
+
+```{r c3-pca-summary}
+pca_input <- expanded_c3_mat_norm
+pca_input[!is.finite(pca_input)] <- 0
+keep_peaks <- matrixStats::colSds(pca_input, na.rm = TRUE) > 0
+pca_input <- pca_input[, keep_peaks, drop = FALSE]
+pca_input <- scale(pca_input)
+pca_input[!is.finite(pca_input)] <- 0
+c3_pca <- prcomp(pca_input, center = FALSE, scale. = FALSE)
+
+pca_tbl <- expanded_global_annotation %>%
+  mutate(
+    PC1 = c3_pca$x[, 1],
+    PC2 = c3_pca$x[, 2],
+    point_label = dplyr::case_when(
+      subtype == "Cardiomyocyte" ~ paste0("CM ", trajectory_stage),
+      subtype == "Endothelial" ~ paste0("EC ", trajectory_stage),
+      subtype == "Endoderm" & trajectory_stage == "EpiSC" ~ "Endoderm EpiSC",
+      subtype == "Endoderm" ~ "Endoderm DE",
+      subtype == "PSM WT" ~ paste0("PSM WT ", trajectory_stage),
+      subtype == "PSM Pbx1/2-DKO" ~ paste0("PSM DKO ", trajectory_stage),
+      subtype == "PSM pMsgn1-mut" ~ paste0("PSM pMsgn1-mut ", trajectory_stage),
+      TRUE ~ paste(subtype, trajectory_stage)
+    )
+  )
+
+readr::write_csv(pca_tbl, file.path(TABLES_DIR, "expanded_c3_pca_scores.csv"))
+
+pca_plot <- ggplot(pca_tbl, aes(x = PC1, y = PC2, color = subtype)) +
+  geom_point(size = 1.8, alpha = 0.85) +
+  geom_text(aes(label = point_label), size = 1.6, check_overlap = TRUE, nudge_y = 0.04 * diff(range(pca_tbl$PC2, na.rm = TRUE)), show.legend = FALSE) +
+  stat_ellipse(aes(group = subtype), linewidth = 0.7, alpha = 0.35, type = "norm", level = 0.68, show.legend = FALSE) +
+  scale_color_manual(values = expanded_colors) +
+  labs(
+    title = "PCA across all trajectories using all C3 marker peaks",
+    subtitle = "Each point is one replicate/sample; CM is restricted to Day 0/3/6 and points are labeled so within-trajectory positions are visible",
+    x = paste0("PC1 (", sprintf("%.1f", 100 * summary(c3_pca)$importance[2, 1]), "%)"),
+    y = paste0("PC2 (", sprintf("%.1f", 100 * summary(c3_pca)$importance[2, 2]), "%)")
+  ) +
+  theme_classic(base_size = 8.5)
+
+fig_pca_pdf <- file.path(FIGURES_DIR, "expanded_c3_pca_plot.pdf")
+fig_pca_png <- file.path(FIGURES_DIR, "expanded_c3_pca_plot.png")
+ggsave(fig_pca_pdf, pca_plot, width = 4, height = 4)
+ggsave(fig_pca_png, pca_plot, width = 4, height = 4, dpi = 400)
+knitr::include_graphics(fig_pca_png)
+```
+
+## 15. Focused Endothelial-Linked C3 Peaks Versus the Rest of C3
+
+```{r focused-5-vs-88}
+endo_n <- sum(c3_subset_tbl$c3_subset == "EC-related C3 marker peaks")
+meso_n <- sum(c3_subset_tbl$c3_subset == "Mesoderm-related C3 peaks")
+rest_n <- nrow(c3_subset_tbl) - endo_n - meso_n
+focused_subset_labels <- c(
+  "EC-related C3 marker peaks" = paste0("EC-related C3 marker peaks (n=", endo_n, ")"),
+  "Mesoderm-related C3 peaks" = paste0("Mesoderm-related C3 marker peaks (n=", meso_n, ")"),
+  "Remaining C3 marker peaks" = paste0("All other C3 marker peaks (n=", rest_n, ")")
+)
+
+focused_c3_subset_tbl <- c3_subset_tbl %>%
+  mutate(
+    focused_subset = dplyr::case_when(
+      c3_subset == "EC-related C3 marker peaks" ~ "EC-related C3 marker peaks",
+      c3_subset == "Mesoderm-related C3 peaks" ~ "Mesoderm-related C3 peaks",
+      TRUE ~ "Remaining C3 marker peaks"
+    )
+  )
+
+psm_subset_scores <- psm_c3_long %>%
+  left_join(psm_annotation %>% dplyr::select(file_name, branch, trajectory_stage, stage_rank, replicate), by = "file_name") %>%
+  left_join(focused_c3_subset_tbl %>% dplyr::select(peak_id, focused_subset), by = "peak_id") %>%
+  group_by(branch, focused_subset, file_name, trajectory_stage, stage_rank, replicate) %>%
+  summarise(subset_mean_norm = mean(signal_norm, na.rm = TRUE), .groups = "drop") %>%
+  ungroup() %>%
+  mutate(subtype = paste0("PSM ", branch))
+
+focused_main <- c3_subset_scores %>%
+  mutate(
+    focused_subset = dplyr::case_when(
+      c3_subset == "EC-related C3 marker peaks" ~ "EC-related C3 marker peaks",
+      c3_subset == "Mesoderm-related C3 peaks" ~ "Mesoderm-related C3 peaks",
+      TRUE ~ "Remaining C3 marker peaks"
+    )
+  ) %>%
+  group_by(lineage, focused_subset, file_name, trajectory_stage, stage_rank, replicate, stage_key) %>%
+  summarise(subset_mean_norm = mean(subset_mean_norm, na.rm = TRUE), .groups = "drop") %>%
+  mutate(subtype = lineage) %>%
+  dplyr::select(subtype, focused_subset, file_name, trajectory_stage, stage_rank, replicate, subset_mean_norm)
+
+focused_scores <- focused_main %>%
+  filter(
+    (subtype == "Cardiomyocyte" & stage_rank %in% c(0, 3, 6)) |
+      (subtype == "Endothelial" & trajectory_stage %in% c("ES", "HE1", "HE2"))
+  ) %>%
+  left_join(cm_ec_axis_map, by = c("subtype" = "lineage", "trajectory_stage")) %>%
+  filter(!is.na(aligned_stage)) %>%
+  mutate(subtype = factor(subtype, levels = c("Cardiomyocyte", "Endothelial")))
+
+focused_stage_scores <- focused_scores %>%
+  group_by(subtype, focused_subset, trajectory_stage, aligned_stage, aligned_label) %>%
+  group_modify(~range_summary(.x, "subset_mean_norm")) %>%
+  ungroup() %>%
+  dplyr::rename(mean_norm = mean)
+
+focused_plot <- ggplot(focused_scores, aes(x = aligned_stage, y = subset_mean_norm, color = subtype, group = interaction(subtype, replicate))) +
+  geom_line(linewidth = 0.40, alpha = 0.28) +
+  geom_point(size = 1.1, alpha = 0.5) +
+  geom_linerange(
+    data = focused_stage_scores %>% filter(n > 1),
+    aes(x = aligned_stage, ymin = ymin, ymax = ymax, color = subtype),
+    linewidth = 0.9,
+    alpha = 0.18,
+    inherit.aes = FALSE
+  ) +
+  geom_line(
+    data = focused_stage_scores,
+    aes(x = aligned_stage, y = mean_norm, group = subtype, color = subtype),
+    linewidth = 1.35,
+    inherit.aes = FALSE
+  ) +
+  geom_point(
+    data = focused_stage_scores,
+    aes(x = aligned_stage, y = mean_norm, color = subtype),
+    size = 2.1,
+    inherit.aes = FALSE
+  ) +
+  facet_wrap(~factor(focused_subset, levels = names(focused_subset_labels), labels = unname(focused_subset_labels)), ncol = 1) +
+  scale_color_manual(values = cm_ec_lineage_colors, labels = cm_ec_lineage_labels) +
+  scale_x_continuous(
+    breaks = c(0, 3, 6),
+    labels = c("CM D0\nEC ES", "CM D3\nEC HE1", "CM D6\nEC HE2")
+  ) +
+  labs(
+    title = "EC-related and mesoderm-related C3 marker peaks versus the rest of C3 across CM and EC differentiation",
+    subtitle = "Exact region subsets only: EC = Nfatc1/Rasgrp3/Aplnr peak 2 peaks; mesoderm = Mesp1/Snai1/Mixl1/Sp5 peaks",
+    x = "Matched developmental stages",
+    y = "Mean normalized accessibility"
+  ) +
+  theme_classic(base_size = 9) +
+  theme(legend.position = "top", axis.text.x = element_text(size = 8))
+
+fig_focus_pdf <- file.path(FIGURES_DIR, "focused_endothelial_vs_rest_c3.pdf")
+fig_focus_png <- file.path(FIGURES_DIR, "focused_endothelial_vs_rest_c3.png")
+ggsave(fig_focus_pdf, focused_plot, width = 3, height = 5)
+ggsave(fig_focus_png, focused_plot, width = 3, height = 5, dpi = 400)
+knitr::include_graphics(fig_focus_png)
+```
+
+## 16. Single-Panel Overlay on a Shared Developmental Alignment Axis
+
+```{r common-cm-axis}
+common_axis_map <- cm_ec_psm_axis_map %>%
+  transmute(subtype = lineage, trajectory_stage, aligned_stage, aligned_label)
+
+common_axis_scores <- bind_rows(
+  cm_ec_sample_scores %>%
+    transmute(subtype = lineage, trajectory_stage, stage_rank, aligned_stage, aligned_label, replicate, C3_norm),
+  psm_overlay_all_scores %>%
+    transmute(subtype = lineage, trajectory_stage, stage_rank, aligned_stage, aligned_label, replicate, C3_norm)
+) %>%
+  mutate(subtype = factor(subtype, levels = c("Cardiomyocyte", "Endothelial", "Presomitic mesoderm")))
+
+common_axis_stage_scores <- common_axis_scores %>%
+  group_by(subtype, trajectory_stage, stage_rank, aligned_stage, aligned_label) %>%
+  group_modify(~range_summary(.x, "C3_norm")) %>%
+  ungroup() %>%
+  dplyr::rename(mean_raw = mean)
+
+cm_equivalence_tbl <- common_axis_stage_scores %>%
+  dplyr::select(subtype, trajectory_stage, stage_rank, aligned_stage, mean_raw) %>%
+  arrange(subtype, aligned_stage, stage_rank)
+
+readr::write_csv(cm_equivalence_tbl, file.path(TABLES_DIR, "cm_equivalent_axis_mapping.csv"))
+
+common_axis_colors <- cm_ec_psm_lineage_colors
+common_axis_breaks <- cm_ec_psm_breaks
+common_axis_labels <- cm_ec_psm_labels
+
+common_axis_plot <- ggplot(common_axis_scores, aes(x = aligned_stage, y = C3_norm, color = subtype, group = interaction(subtype, replicate))) +
+  geom_line(linewidth = 0.45, alpha = 0.28) +
+  geom_point(size = 1.2, alpha = 0.5) +
+  geom_linerange(
+    data = common_axis_stage_scores %>% filter(n > 1),
+    aes(x = aligned_stage, ymin = ymin, ymax = ymax, color = subtype),
+    linewidth = 0.9,
+    alpha = 0.18,
+    inherit.aes = FALSE
+  ) +
+  geom_line(
+    data = common_axis_stage_scores,
+    aes(x = aligned_stage, y = mean_raw, group = subtype, color = subtype),
+    linewidth = 1.35,
+    inherit.aes = FALSE
+  ) +
+  geom_point(
+    data = common_axis_stage_scores,
+    aes(x = aligned_stage, y = mean_raw, color = subtype),
+    size = 2.2,
+    inherit.aes = FALSE
+  ) +
+  scale_color_manual(values = common_axis_colors, labels = cm_ec_psm_lineage_labels) +
+  scale_x_continuous(breaks = common_axis_breaks, labels = common_axis_labels) +
+  labs(
+    title = "Shared matched-stage overlay for CM, EC, and WT presomitic differentiation",
+    subtitle = "This is the direct comparison view: matched CM day 0/3/6, EC ES/HE1/HE2, and WT presomitic EpiSC/24 h/48 h stages are shown",
+    x = "Matched developmental stages",
+    y = "Globally normalized mean accessibility across all C3 marker peaks"
+  ) +
+  theme_classic(base_size = 9) +
+  theme(axis.text.x = element_text(size = 8), legend.position = "top")
+
+fig_common_pdf <- file.path(FIGURES_DIR, "global_c3_common_cm_equivalent_axis.pdf")
+fig_common_png <- file.path(FIGURES_DIR, "global_c3_common_cm_equivalent_axis.png")
+ggsave(fig_common_pdf, common_axis_plot, width = 3, height = 3)
+ggsave(fig_common_png, common_axis_plot, width = 3, height = 3, dpi = 400)
+knitr::include_graphics(fig_common_png)
+```
+
+```{r common-cm-axis-matched-only}
+focused_general_scores <- focused_scores %>%
+  filter(focused_subset == "Remaining C3 marker peaks")
+
+focused_general_stage_scores <- focused_stage_scores %>%
+  filter(focused_subset == "Remaining C3 marker peaks") %>%
+  dplyr::rename(mean_norm = mean_norm)
+
+matched_axis_plot <- ggplot(focused_general_scores, aes(x = aligned_stage, y = subset_mean_norm, color = subtype, group = interaction(subtype, replicate))) +
+  geom_line(linewidth = 0.55, alpha = 0.30) +
+  geom_point(size = 1.6, alpha = 0.55) +
+  geom_linerange(
+    data = focused_general_stage_scores %>% filter(n > 1),
+    aes(x = aligned_stage, ymin = ymin, ymax = ymax, color = subtype),
+    linewidth = 0.95,
+    alpha = 0.18,
+    inherit.aes = FALSE
+  ) +
+  geom_line(
+    data = focused_general_stage_scores,
+    aes(x = aligned_stage, y = mean_norm, group = subtype, color = subtype),
+    linewidth = 1.45,
+    inherit.aes = FALSE
+  ) +
+  geom_point(
+    data = focused_general_stage_scores,
+    aes(x = aligned_stage, y = mean_norm, color = subtype),
+    size = 2.4,
+    inherit.aes = FALSE
+  ) +
+  scale_color_manual(values = common_axis_colors, labels = cm_ec_lineage_labels) +
+  scale_x_continuous(breaks = common_axis_breaks, labels = common_axis_labels) +
+  labs(
+    title = "General C3 marker program across matched CM and EC stages",
+    subtitle = "This companion plot keeps only the non-EC-related C3 marker peaks, to compare against the EC-related subset above",
+    x = "Matched developmental stages",
+    y = "Mean normalized accessibility across all other C3 marker peaks"
+  ) +
+  theme_classic(base_size = 9) +
+  theme(axis.text.x = element_text(size = 8), legend.position = "top")
+
+fig_common_matched_pdf <- file.path(FIGURES_DIR, "global_c3_common_cm_equivalent_axis_matched_only.pdf")
+fig_common_matched_png <- file.path(FIGURES_DIR, "global_c3_common_cm_equivalent_axis_matched_only.png")
+ggsave(fig_common_matched_pdf, matched_axis_plot, width = 3, height = 3)
+ggsave(fig_common_matched_png, matched_axis_plot, width = 3, height = 3, dpi = 400)
+knitr::include_graphics(fig_common_matched_png)
+```
+
+## 17. Combined CM-EC Comparison Panels
+
+```{r combined-cm-ec-panels}
+combined_cm_ec_panels <- (
+  common_axis_plot +
+    labs(tag = "A") +
+    theme(legend.position = "top", plot.tag = element_text(face = "bold", size = 10))
+) / (
+  p_mesoderm_related +
+    labs(tag = "B") +
+    theme(legend.position = "top", plot.tag = element_text(face = "bold", size = 10))
+) / (
+  p_ec_related +
+    labs(tag = "C") +
+    theme(legend.position = "top", plot.tag = element_text(face = "bold", size = 10))
+) +
+  patchwork::plot_layout(ncol = 1, heights = c(1, 1, 1), guides = "collect") &
+  theme(legend.position = "top")
+
+fig_combined_cm_ec_pdf <- file.path(FIGURES_DIR, "combined_cm_ec_panels_1col3rows.pdf")
+fig_combined_cm_ec_png <- file.path(FIGURES_DIR, "combined_cm_ec_panels_1col3rows.png")
+fig_combined_cm_ec_svg <- file.path(FIGURES_DIR, "combined_cm_ec_panels_1col3rows.svg")
+
+ggsave(fig_combined_cm_ec_pdf, combined_cm_ec_panels, width = 2.5, height = 7.5, device = grDevices::pdf)
+ggsave(fig_combined_cm_ec_png, combined_cm_ec_panels, width = 2.5, height = 7.5, dpi = 400)
+ggsave(fig_combined_cm_ec_svg, combined_cm_ec_panels, width = 2.5, height = 7.5, device = svglite::svglite)
+knitr::include_graphics(fig_combined_cm_ec_png)
+```
+
+## 17. Browser-Style Panels for EC- and Mesoderm-Related C3 Marker Peaks
+
+```{r endothelial-c3-browser-panels}
+browser_fig_dir <- file.path(ROOT_DIR, "results", "C3_lineage_peak_browser_montages", "figures")
+browser_pages <- c(
+  file.path(browser_fig_dir, "ec_related_c3_browser_page_01.png"),
+  file.path(browser_fig_dir, "mesoderm_related_c3_browser_page_01.png"),
+  file.path(browser_fig_dir, "mesoderm_related_c3_browser_page_02.png")
+)
+
+missing_browser_pages <- browser_pages[!file.exists(browser_pages)]
+if (length(missing_browser_pages) > 0) {
+  stop(
+    "Missing browser montage pages from the standalone notebook:\n",
+    paste(missing_browser_pages, collapse = "\n"),
+    "\nPlease render R_code/C3_lineage_peak_browser_montages.Rmd first."
+  )
+}
+
+knitr::include_graphics(browser_pages)
+```
+
+## 18. All C3 Marker Peak Covplots
+
+The full paginated covplot set for **all C3 marker peaks** has been moved into a dedicated standalone notebook so this main trajectory notebook remains fast to knit.
+
+Standalone notebook:
+- `R_code/C3_lineage_all_marker_covplots.Rmd`
+
+That notebook now reuses the same browser-style logic as `C3_marker_browser_montage_selected_studies.Rmd`:
+
+- exact C3 marker peak regions from `Epiblast_clusters_marker_peaks_annotated_reg_log2FC0.5.tsv`
+- direct bigWig size-factor normalization on the marker-peak universe
+- real gene models shown above the coverage tracks
+- browser-style filled polygon tracks rendered separately as a page-by-page atlas
+
+## 19. Compact Multi-Panel Figure Assembly
+
+```{r multi-panel-assembly}
+panelA_tagged <- panelA + labs(tag = "A")
+panelB_focus <- panelB + labs(tag = "B") + theme(plot.tag = element_text(face = "bold", size = 14))
+panelD_tagged <- panelD + labs(tag = "C")
+
+multi_panel_preview <- panelA_tagged / panelD_tagged +
+  patchwork::plot_annotation(
+    title = "Developmental trajectories of the C3 chromatin program",
+    subtitle = "Main panel: global C3 accessibility across cardiomyocyte, endothelial emergence, and definitive endoderm; contrast panel: C2 accessibility"
+  )
+
+fig_multi_pdf <- file.path(FIGURES_DIR, "main_figure_overview.pdf")
+fig_multi_png <- file.path(FIGURES_DIR, "main_figure_overview.png")
+ggsave(fig_multi_pdf, multi_panel_preview, width = 12, height = 8.5)
+ggsave(fig_multi_png, multi_panel_preview, width = 12, height = 8.5, dpi = 400)
+knitr::include_graphics(fig_multi_png)
+```
+
+## 20. Final Interpretation
+
+```{r interpretation, results='asis'}
+delta_fmt <- function(x) ifelse(is.na(x), "NA", sprintf("%+.2f", x))
+for (i in seq_len(nrow(trajectory_delta_tbl))) {
+  row <- trajectory_delta_tbl[i, ]
+  cat(
+    "- `", row$lineage, "`: from `", row$start_stage, "` to `", row$end_stage,
+    "`, the globally normalized `C3` score changes by `", delta_fmt(row$C3_delta_end_vs_start),
+    "` and the globally normalized `C2` score changes by `", delta_fmt(row$C2_delta_end_vs_start), "`.\n",
+    sep = ""
+  )
+}
+cat("- The endothelial panel uses the locally supported emergence segment `ES -> HE1 -> HE2`; later `HP/HB` divergence is not available as a matched local trajectory in the current cache and is therefore not forced into the main figure.\n")
+cat("- The selected-locus plots report **accessibility of C3 marker peak regions linked to those genes**, not expression. Genes without C3 marker peaks are listed as absent and are omitted from that secondary panel.\n")
+cat("- The `C3` marker-peak tables remain separate from that peak-linked panel. All start-vs-end tests written to `all_c3_marker_peak_results_main_lineages.csv` and `all_c3_marker_peak_results_psm_descriptive.csv` use **only C3 marker peaks** from `Epiblast_clusters_marker_peaks_annotated_reg_log2FC0.5.tsv`.\n")
+cat("- The subset plot explicitly tests the idea that the endothelial/endocardial-linked fraction of `C3` may behave differently from the rest of the program. That is the cleanest quantitative way in this notebook to ask whether endothelial-related `C3` peaks remain relatively open while broader `C3` accessibility closes.\n")
+```
+
+## 21. Exported Outputs and Session Info
+
+```{r outputs}
+cat('Figures:\n')
+for (f in sort(list.files(FIGURES_DIR, full.names = TRUE))) cat('-', f, '\n')
+cat('\nTables:\n')
+for (f in sort(list.files(TABLES_DIR, full.names = TRUE))) cat('-', f, '\n')
+```
+
+```{r session-info}
+sessionInfo()
+```
