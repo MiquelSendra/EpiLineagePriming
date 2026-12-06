@@ -8,7 +8,7 @@ export EPIPRIME_REPO=/path/to/EpiLineagePriming         # this repository
 cd "$EPIPRIME_REPO"                                      # run scripts from the repo root
 ```
 
-The data root mirrors the folder layout used during the analysis. Inputs come from four places:
+Inputs come from four places:
 our deposits, public repositories, other scripts in this repository, and R/Bioconductor packages
 that download data themselves.
 

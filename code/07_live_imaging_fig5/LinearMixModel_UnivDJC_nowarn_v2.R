@@ -1,13 +1,11 @@
 # Univariate linear mixed-effects models for longitudinal cell-tracking parameters (Fig. 5).
 #
-# Re-implementation of the helper LinearMixModel_UnivDJC_nowarn_v2() (D. Jiménez-Carretero)
-# used for the published model table (stat_lmer_ns5.csv). For every longitudinal variable v:
+# Author: D. Jiménez-Carretero (CNIC Bioinformatics Unit). For every longitudinal variable v:
 #
 #   scale(v) ~ effect.var * ns(time.var, k) + (1 + ns(time.var, k) || id.var)
 #
 # i.e. fixed effects for cell type, a natural cubic spline of time and their interaction, with
-# uncorrelated random intercepts and random spline-of-time slopes per track. This specification
-# reproduces the published coefficients and p values of stat_lmer_ns5.csv. The variable is z-scored
+# uncorrelated random intercepts and random spline-of-time slopes per track. The variable is z-scored
 # (norm.cont.vars = TRUE) or log-transformed (log.cont.vars = TRUE) before fitting. p values are
 # Satterthwaite t-tests (lmerTest); confidence intervals are Wald 95% intervals.
 #

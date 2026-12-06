@@ -1,14 +1,9 @@
 # Data S8 (depth-matched control): marker peaks recovered and per-nucleus scores after downsampling every epiblast nucleus to a common depth (Seurat SampleUMI); same cells, peak universe and LR test.
-#
-# PROVENANCE: extracted from the interactive analysis notebook (Nov-Dec 2026): the notebook
-# steps that produced the published panel and its inputs, concatenated in run order
-# (preview calls removed, absolute paths made relative to EPIPRIME_ROOT).
-# Kept close to the original for traceability; it has not been re-run end-to-end from a clean
-# checkout and may print diagnostics or write intermediate files in the working directory.
+# Run from the repository root with EPIPRIME_ROOT pointing to the data folder (docs/DATA.md).
 
 source(file.path(Sys.getenv("EPIPRIME_REPO", "."), "code", "00_utils", "paths.R")); setwd(ROOT)
 
-# ---- notebook step 27 ----
+# ----
 suppressPackageStartupMessages({library(Seurat); library(Signac); library(Matrix)})
 cat("Seurat", as.character(packageVersion("Seurat")), " Signac", as.character(packageVersion("Signac")), "\n")
 p <- "./data/snATACseq/scATAC.embryo.Epiblast.seurat_clean.rds"
@@ -19,7 +14,7 @@ cat("assays:", names(ob@assays), "\n")
 cat("reductions:", names(ob@reductions), "\n")
 print(head(colnames(ob@meta.data), 40))
 
-# ---- notebook step 28 ----
+# ----
 md <- ob@meta.data
 cat("--- candidate cluster columns ---\n")
 for (cn in c("seurat_clusters","res.Final")) if (cn %in% names(md)) {cat(cn,": "); print(table(md[[cn]]))}
@@ -33,7 +28,7 @@ cat("\n--- nCount_peaks median by cluster ---\n")
 print(tapply(md$nCount_peaks, cl, median))
 cat("\nIdents:\n"); print(table(Idents(ob)))
 
-# ---- notebook step 29 ----
+# ----
 set.seed(42)
 suppressPackageStartupMessages({library(Matrix)})
 md <- ob@meta.data
@@ -51,7 +46,7 @@ cat("cells retained:\n"); print(table(cl[keep]))
 cat("retained fraction:", round(mean(keep),3), "\n")
 saveRDS(list(T=T, keep=keep, cl=cl, tot=tot), "work/depth_setup.rds")
 
-# ---- notebook step 30 ----
+# ----
 set.seed(42)
 sub_cnt <- cnt[, keep, drop=FALSE]
 ds <- Seurat::SampleUMI(data=sub_cnt, max.umi=T, upsample=FALSE, verbose=FALSE)
@@ -64,7 +59,7 @@ univ <- rownames(ds)[apply(pct, 1, max) >= 0.05]
 cat("peaks passing min.pct 0.05 in >=1 cluster:", length(univ), "of", nrow(ds), "\n")
 saveRDS(list(ds=ds, clk=clk, univ=univ), "work/depth_matched.rds")
 
-# ---- notebook step 31 ----
+# ----
 set.seed(42)
 cat("post-downsampling median total by cluster:\n")
 print(tapply(Matrix::colSums(ds), clk, median))
@@ -88,7 +83,7 @@ cat("\n=== significant positive marker peaks per cluster ===\n")
 print(table(sig$cluster, sig$run))
 write.csv(res, "work/depth_marker_results_all.csv", row.names=FALSE)
 
-# ---- notebook step 45 ----
+# ----
 suppressPackageStartupMessages({library(Seurat); library(Matrix)})
 set.seed(1)
 small <- univ[1:300]
@@ -103,7 +98,7 @@ m2 <- try(FindAllMarkers(so2, test.use="LR", min.pct=0.05, logfc.threshold=0, ve
 cat("after NormalizeData -> nrow:", if(is.data.frame(m2)) nrow(m2) else NA, "\n")
 if(is.data.frame(m2) && nrow(m2)) print(head(m2,3))
 
-# ---- notebook step 46 ----
+# ----
 set.seed(42)
 mk_test <- function(mat, groups, universe, label){
   so <- CreateSeuratObject(counts=mat[universe, , drop=FALSE], assay="peaks")

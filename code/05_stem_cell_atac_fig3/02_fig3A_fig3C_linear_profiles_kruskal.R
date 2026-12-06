@@ -1,6 +1,6 @@
 # Fig. 3A and 3C aggregate profiles on a LINEAR scale (mean of size-factor-normalised signal, +-95% CI across samples)
-# Re-implements section 8 and section 16.3 of R_code/WT_steady_state_text_and_studywise_meta.Rmd without the log2 transform.
-# Run from anywhere:  Rscript intermediate/analysis/fig3_linear_profiles.R
+# Re-implements section 8 and section 16.3 of 07_steady_state_studywise_meta.Rmd without the log2 transform.
+# Run from the repository root:  Rscript code/05_stem_cell_atac_fig3/02_fig3A_fig3C_linear_profiles_kruskal.R
 suppressMessages({
   library(dplyr); library(readr); library(tibble); library(purrr); library(tidyr); library(ggplot2)
   library(GenomicRanges); library(rtracklayer); library(ChIPpeakAnno); library(Signac)

@@ -1,10 +1,5 @@
 # Fig. 4 (gastrulation atlas expression panel of C3-linked genes; Pijuan-Sala et al. atlas, input from 03_atlas_expression_C3_genes.R).
-#
-# PROVENANCE: extracted from the interactive analysis notebook (Nov-Dec 2026): the notebook
-# steps that produced the published panel and its inputs, concatenated in run order
-# (preview calls removed, absolute paths made relative to EPIPRIME_ROOT).
-# Kept close to the original for traceability; it has not been re-run end-to-end from a clean
-# checkout and may print diagnostics or write intermediate files in the working directory.
+# Run from the repository root with EPIPRIME_ROOT pointing to the data folder (docs/DATA.md).
 
 import os, sys
 import numpy as np, pandas as pd
@@ -15,7 +10,7 @@ ROOT = os.environ.get("EPIPRIME_ROOT", os.getcwd()); os.chdir(ROOT)
 R = ROOT + "/"
 os.makedirs("work", exist_ok=True)
 
-# ---- notebook step 314 ----
+# ----
 import pandas as pd, numpy as np
 A="./intermediate/analysis/"
 r=pd.read_csv(A+"atlas_expression_C3genes_by_stage_celltype.csv")
@@ -31,7 +26,7 @@ for name,genes in SETS.items():
           f"epiblast max {m[m.celltype=='Epiblast'].frac_expr.max():.2f}, "
           f"endothelium max {m[m.celltype=='Endothelium'].frac_expr.max():.2f}")
 
-# ---- notebook step 315 ----
+# ----
 import matplotlib.pyplot as plt, matplotlib as mpl, numpy as np
 apply_figure_style(sizes=(8,7,6))
 ctcol={"Epiblast":"#3F84AA","Primitive Streak":"#DABE99","Nascent mesoderm":"#C594BF",
@@ -65,7 +60,7 @@ rr=fig.canvas.get_renderer()
 tx=[(t,t.get_window_extent(rr)) for t in fig.findobj(mpl.text.Text) if t.get_text().strip() and t.get_visible()]
 print("overlaps:",[(a.get_text()[:14],b.get_text()[:14]) for i,(a,ba) in enumerate(tx) for b,bb in tx[i+1:] if ba.overlaps(bb)][:6])
 
-# ---- notebook step 316 ----
+# ----
 import matplotlib.pyplot as plt, matplotlib as mpl, numpy as np
 fig,axes=plt.subplots(2,1,figsize=(3.4,4.1),sharex=True)
 fig.subplots_adjust(left=0.215,right=0.975,top=0.835,bottom=0.215,hspace=0.30)

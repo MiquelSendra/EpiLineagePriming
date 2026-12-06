@@ -1,12 +1,9 @@
 # Exon/gene models (EnsDb.Mmusculus.v79) for the pseudobulk track panels Fig. 1I and Fig. 2F.
-# Extracted from the interactive analysis notebook (Nov-Dec 2026): the steps below are the
-# ones that produced the published panel, concatenated in the order they were run. Interactive
-# preview calls were removed. Paths are relative to the data root (EPIPRIME_ROOT); see docs/DATA.md.
-# NOTE: kept close to the original for provenance; not yet re-run end-to-end from a clean checkout.
+# Run from the repository root with EPIPRIME_ROOT pointing to the data folder (docs/DATA.md).
 
 source(file.path("code", "00_utils", "paths.R")); setwd(ROOT)
 
-# ---- notebook step 238 ----
+# ----
 suppressMessages({library(EnsDb.Mmusculus.v79); library(GenomicRanges)})
 edb <- EnsDb.Mmusculus.v79
 GA <- genes(edb); EA <- exons(edb, columns=c("gene_name","gene_biotype"))

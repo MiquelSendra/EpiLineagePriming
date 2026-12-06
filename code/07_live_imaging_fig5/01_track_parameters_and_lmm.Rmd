@@ -24,13 +24,9 @@ header-includes:
 
 
 <!--
-Provenance: derived from the 4D tracking notebook used since the bioRxiv version
-(branch biorxiv-2024, preprocessing_scripts/4D_tracking_behaviors_v2.Rmd). Everything after the
-linear mixed-effects models (feature-table cleaning, PCA/clustering, t-SNE/UMAP behaviour
-classes) was removed: that analysis is not part of this paper.
-
-Multiple-testing note: `pval.adj` below is Holm-adjusted across all parameters x windows x
-spline terms (1,398 tests); this is the column reported for Fig. 5G and data S9.
+Migration parameters on sliding sub-tracks and linear mixed-effects models (ET vs CM), embryo KM1.
+`pval.adj` is Holm-adjusted across all coefficients of the model table (1,398 tests); this is
+the column reported in Fig. 5E and data S9.
 -->
 
 # DATA

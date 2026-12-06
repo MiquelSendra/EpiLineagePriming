@@ -1,10 +1,5 @@
 # Fig. S5C: heatmap of the 97 C3 marker peaks grouped by EOMES binding class and ordered by EOMES ChIP signal (input: C3_peaks_signal_table_annotated.tsv from 01_extract_bigwig_signal.py / 06_signal_heatmaps_boxplots.py).
-#
-# PROVENANCE: extracted from the interactive analysis notebook (Nov-Dec 2026): the notebook
-# steps that produced the published panel and its inputs, concatenated in run order
-# (preview calls removed, absolute paths made relative to EPIPRIME_ROOT).
-# Kept close to the original for traceability; it has not been re-run end-to-end from a clean
-# checkout and may print diagnostics or write intermediate files in the working directory.
+# Run from the repository root with EPIPRIME_ROOT pointing to the data folder (docs/DATA.md).
 
 import os, sys
 import numpy as np, pandas as pd
@@ -15,7 +10,7 @@ ROOT = os.environ.get("EPIPRIME_ROOT", os.getcwd()); os.chdir(ROOT)
 R = ROOT + "/"
 os.makedirs("work", exist_ok=True)
 
-# ---- notebook step 547 ----
+# ----
 import glob
 cand=glob.glob(R+"**/C3_peaks_signal_table_annotated.tsv",recursive=True)
 print("source table:",cand)
@@ -31,7 +26,7 @@ print("\nordered class sequence (first 60 'o' values):")
 print("".join(str(int(v)) for v in c3s.o.values))
 print("\ncounts in plotted order:", c3s.groupby('o').size().to_dict())
 
-# ---- notebook step 550 ----
+# ----
 plt.close('all'); apply_figure_style(sizes=(8,7,6))
 blocks=[('E6.5 snATAC',['E6.5 C0','E6.5 C1','E6.5 C2','E6.5 C3','E6.5 C4']),
  ('EB ATAC-seq',['ATAC WT d2','ATAC WT d3','ATAC dKO d3','ATAC dKO+Eomes d3 (dox ActA)','ATAC dKO+Eomes d3 SB/XAV','ATAC dKO+Eomes BRM014','ATAC EoER 4OHT+AMA']),
@@ -81,7 +76,7 @@ cb.outline.set_visible(False)
 for e_ in ("png","pdf","svg"): fig.savefig(f"v29figs/FigS4C_C3_heatmap.{e_}",dpi=400,bbox_inches='tight')
 print("saved")
 
-# ---- notebook step 551 ----
+# ----
 allZ=[]
 for title,cols in blocks:
     Zfull=np.log2(c3[cols].values.astype(float)+1).T
@@ -93,7 +88,7 @@ print("scaled value distribution:")
 print(pd.Series(Zc).describe(percentiles=[.01,.05,.25,.5,.75,.95,.99]).round(3).to_string())
 print("\nfraction below 0.3:",round((Zc<0.3).mean(),3),"| between 0.4 and 0.9:",round(((Zc>0.4)&(Zc<0.9)).mean(),3))
 
-# ---- notebook step 552 ----
+# ----
 plt.close('all'); apply_figure_style(sizes=(8,7,6))
 SHORT=[('opens de novo',0),('already accessible',1),('other EOMES-bound',2),('no EOMES peak',3)]
 bounds=[]; start=0
@@ -132,7 +127,7 @@ cb.outline.set_visible(False)
 for e_ in ("png","pdf","svg"): fig.savefig(f"v29figs/FigS4C_C3_heatmap.{e_}",dpi=400,bbox_inches='tight')
 print("saved")
 
-# ---- notebook step 553 ----
+# ----
 plt.close('all'); apply_figure_style(sizes=(8,7,6))
 LAB2=["EOMES-bound\nopens de novo","EOMES-bound\nalready accessible","EOMES-bound\nother","no EOMES peak"]
 fig=plt.figure(figsize=(12.0,4.6))

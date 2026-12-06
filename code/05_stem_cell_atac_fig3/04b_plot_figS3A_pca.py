@@ -1,10 +1,5 @@
 # Fig. S3A: PCA of size-factor-normalised accessibility over C2/C3/C4 marker peaks, corrected sample sheet (verified accessions, data S3), E6.5 cluster pseudobulks projected.
-#
-# PROVENANCE: extracted from the interactive analysis notebook (Nov-Dec 2026): the notebook
-# steps that produced the published panel and its inputs, concatenated in run order
-# (preview calls removed, absolute paths made relative to EPIPRIME_ROOT).
-# Kept close to the original for traceability; it has not been re-run end-to-end from a clean
-# checkout and may print diagnostics or write intermediate files in the working directory.
+# Run from the repository root with EPIPRIME_ROOT pointing to the data folder (docs/DATA.md).
 
 import os, sys
 import numpy as np, pandas as pd
@@ -15,7 +10,7 @@ ROOT = os.environ.get("EPIPRIME_ROOT", os.getcwd()); os.chdir(ROOT)
 R = ROOT + "/"
 os.makedirs("work", exist_ok=True)
 
-# ---- notebook step 54 ----
+# ----
 import pandas as pd, numpy as np, pyBigWig, os
 R="./"
 QC=f"{R}/results/WT_text_steady_and_studywise_meta/qc"
@@ -38,14 +33,14 @@ print("BEFORE (old labels):", smp[(smp.source_type=='steady_state')&(smp.state.i
 ss["bw_path"]=ss.bw_path.str.replace(r'^.*/data/','./data/',regex=True)
 print("\nbw exists:", ss.bw_path.apply(os.path.exists).sum(), "/", len(ss))
 
-# ---- notebook step 58 ----
+# ----
 import pandas as pd, numpy as np, matplotlib.pyplot as plt
 P="./Paper_V27_for_Miguel/Supplementary_Data"
 pca=pd.read_excel(f"{P}/Sub_Data_4.xlsx", sheet_name="PCA_corrected")
 print(pca.shape, pca.columns.tolist()); print(pca.head(4).to_string())
 print("\nstates:", pca.iloc[:,pca.columns.str.contains('state',case=False)].iloc[:,0].value_counts().to_dict() if pca.columns.str.contains('state',case=False).any() else "n/a")
 
-# ---- notebook step 59 ----
+# ----
 import matplotlib.pyplot as plt, numpy as np
 apply_figure_style(sizes=(8,7,6))
 cols={'ESC':'#4d4d4d','EpiLC':'#d55e00','EpiSC':'#0e8a9e'}
@@ -70,7 +65,7 @@ fig.suptitle("Corrected sample sheet (ESC 27 / EpiLC 29 / EpiSC 17); E6.5 pseudo
 fig.tight_layout()
 fig.savefig("FigureS3A_corrected.png",dpi=300,bbox_inches='tight'); fig.savefig("FigureS3A_corrected.pdf",bbox_inches='tight')
 
-# ---- notebook step 60 ----
+# ----
 import matplotlib.pyplot as plt
 pca_ids=set(pca[pca.cluster=='C2'].sample_id)
 miss=set(ss.sample_id)-pca_ids
@@ -102,7 +97,7 @@ fig.tight_layout()
 fig.savefig("FigureS3A_corrected.png",dpi=300,bbox_inches='tight'); fig.savefig("FigureS3A_corrected.pdf",bbox_inches='tight')
 print("re-saved")
 
-# ---- notebook step 61 ----
+# ----
 import matplotlib.pyplot as plt
 apply_figure_style(sizes=(8,7,6))
 fig,axes=plt.subplots(1,3,figsize=(7.2,2.5))

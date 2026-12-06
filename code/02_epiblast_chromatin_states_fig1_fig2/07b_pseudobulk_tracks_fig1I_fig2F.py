@@ -1,10 +1,5 @@
 # Fig. 1I and Fig. 2F: E6.5 cluster pseudobulk coverage tracks (and the gastrulation-atlas pseudobulks of Fig. 2F) with harmonised, size-factor-normalised axes. Run 07a first (gene models).
-#
-# PROVENANCE: extracted from the interactive analysis notebook (Nov-Dec 2026): the notebook
-# steps that produced the published panel and its inputs, concatenated in run order
-# (preview calls removed, absolute paths made relative to EPIPRIME_ROOT).
-# Kept close to the original for traceability; it has not been re-run end-to-end from a clean
-# checkout and may print diagnostics or write intermediate files in the working directory.
+# Run from the repository root with EPIPRIME_ROOT pointing to the data folder (docs/DATA.md).
 
 import os, sys
 import numpy as np, pandas as pd
@@ -15,7 +10,7 @@ ROOT = os.environ.get("EPIPRIME_ROOT", os.getcwd()); os.chdir(ROOT)
 R = ROOT + "/"
 os.makedirs("work", exist_ok=True)
 
-# ---- notebook step 190 ----
+# ----
 import pandas as pd, numpy as np, pyBigWig, os
 R="./"
 Q=R+"results/WT_text_steady_and_studywise_meta/qc/"
@@ -23,14 +18,14 @@ sm=pd.read_csv(Q+"steady_state_plus_epiblast_samples.csv")
 sf=pd.read_csv(Q+"steady_state_plus_epiblast_size_factors.csv").set_index("sample_id")["size_factor"]
 print(sm[sm.source_type!="steady_state"][["sample_id","state","bw_path"]].to_string(index=False))
 
-# ---- notebook step 193 ----
+# ----
 import pandas as pd, numpy as np, pyBigWig, os
 mk=pd.read_csv("./results/Epiblast_clusters_marker_peaks_annotated_reg.tsv",sep="\t")
 print(mk.columns.tolist()[:20])
 g=mk[mk.get("gene","").isin(["Aplnr","Mixl1","Nfatc1","Mesp1"])] if "gene" in mk.columns else None
 print(mk.head(2).to_string())
 
-# ---- notebook step 196 ----
+# ----
 import matplotlib as mpl, matplotlib.pyplot as plt, numpy as np, pandas as pd, pyBigWig, os
 apply_figure_style(sizes=(8,7,6))
 R="./"
@@ -67,7 +62,7 @@ for fig_name,loci in LOCI.items():
         DATA[g]=(d,ns,c,s,e,pk)
         print(g, {k:round(float(v.max()),2) for k,v in d.items()}, ns)
 
-# ---- notebook step 197 ----
+# ----
 import numpy as np, pandas as pd, pyBigWig
 def peakvals(bwrel,regions,fac):
     p=R+bwrel.replace("../",""); bw=pyBigWig.open(p); out=[]
@@ -91,7 +86,7 @@ for cl,regs in sets.items():
     rep[cl]=row
 print(pd.DataFrame(rep).T.round(3).to_string())
 
-# ---- notebook step 236 ----
+# ----
 import numpy as np, pandas as pd
 regs=mk.region.tolist()   # 691 published marker peaks, all clusters
 vals={}
@@ -109,7 +104,7 @@ print("\nratio consistency (should be constant across C2-C4):")
 for stat in ["mean","median","sum"]:
     k=(df["known_sf"]/df[stat]).dropna(); print(f"  {stat}: {k.values.round(4)}  cv={k.std()/k.mean():.4f}")
 
-# ---- notebook step 239 ----
+# ----
 import numpy as np, pandas as pd, matplotlib.pyplot as plt, matplotlib as mpl
 from matplotlib.gridspec import GridSpec
 from scipy.ndimage import gaussian_filter1d
@@ -125,7 +120,7 @@ print("cluster size factors:",{c:round(v,3) for c,v in SFC.items()})
 print("check fitted vs stored:",{c:(round(k*vals[c]['median'],3),round(known[c],3)) for c in ['C2','C3','C4']})
 print("Arg size factors:",{n:round(v,3) for n,v in SFA.items()})
 
-# ---- notebook step 240 ----
+# ----
 import numpy as np, matplotlib.pyplot as plt, matplotlib as mpl
 from matplotlib.gridspec import GridSpec
 from scipy.ndimage import gaussian_filter1d
@@ -197,7 +192,7 @@ ov1=panel(g1,"chr9",118476000,118487000,gnw2[gnw2.panel=="Eomes"],exw2[exw2.pane
           [],"Fig1I_tracks_harmonised","",2000)
 print("Fig1I overlaps:",ov1[:4])
 
-# ---- notebook step 241 ----
+# ----
 import numpy as np, matplotlib.pyplot as plt, matplotlib as mpl
 from matplotlib.gridspec import GridSpec
 

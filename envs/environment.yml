@@ -1,0 +1,15 @@
+name: epilineagepriming
+channels:
+  - conda-forge
+  - bioconda
+dependencies:
+  - python=3.11
+  - numpy
+  - pandas
+  - scipy
+  - statsmodels
+  - matplotlib
+  - openpyxl
+  - pybigwig
+  - pyranges
+  - pillow
