@@ -3,6 +3,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Data: figshare](https://img.shields.io/badge/data-10.6084%2Fm9.figshare.35219221-blue)](https://doi.org/10.6084/m9.figshare.35219221)
 [![Raw data: ArrayExpress](https://img.shields.io/badge/raw%20data-E--MTAB--13802-blue)](https://www.ebi.ac.uk/biostudies/arrayexpress/studies/E-MTAB-13802)
+[![Browser](https://img.shields.io/badge/data%20browser-Hugging%20Face-ffcc4d)](https://huggingface.co/spaces/MiquelSendra/EpiLineagePriming)
 [![bioRxiv](https://img.shields.io/badge/bioRxiv-2024.01.11.575188-b31b1b)](https://doi.org/10.1101/2024.01.11.575188)
 
 Analysis code for
@@ -34,7 +35,9 @@ code/
 ├── 04_multiome_validation_figS2/              validation in an independent multiome atlas (fig. S2)
 ├── 05_stem_cell_atac_fig3/                    ESC/EpiLC/EpiSC and differentiation ATAC-seq (Fig. 3, figs. S3–S4)
 ├── 06_eomes_swisnf_fig4/                      EOMES/SWI-SNF and MESP1 embryoid body datasets (Fig. 4, figs. S5–S6)
-└── 07_live_imaging_fig5/                      migration parameters and mixed-effects models (Fig. 5)
+├── 07_live_imaging_fig5/                      migration parameters and mixed-effects models (Fig. 5)
+└── 08_data_browser/                           export of the data for the interactive browser
+browser/                                       static web browser (Hugging Face Space)
 docs/
 ├── FIGURE_MAP.md                              script and source-data file behind every figure panel
 └── DATA.md                                    data sources and expected folder layout
@@ -108,7 +111,12 @@ Each script states its inputs and outputs in its header. Tables are written to
 
 ## Interactive data browser
 
-The snATAC-seq data can be explored at <https://bioinfo.cnic.es/EpiLineagePriming/>.
+Explore the data at **<https://huggingface.co/spaces/MiquelSendra/EpiLineagePriming>**: cluster
+UMAPs, accessibility of any of the 275,661 epiblast peaks per nucleus, chromVAR motif activity,
+a genome browser of the cluster pseudobulks and the 3D live-imaging tracks. The browser is a static
+page (`browser/`) that reads compact files from the
+[Hugging Face dataset](https://huggingface.co/datasets/MiquelSendra/EpiLineagePriming), which also
+hosts the processed Seurat/Signac objects; they are built by `code/08_data_browser/`.
 
 ## Previous version
 

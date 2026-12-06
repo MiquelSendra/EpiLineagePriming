@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>EpiLineagePriming data browser</title>
+<meta name="description" content="Explore single-nucleus chromatin accessibility of the E6.5 mouse epiblast and live-imaging tracks of cardiac mesoderm progenitors.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Serif:ital,wght@0,500;1,400&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="style.css">
+<script src="vendor/igv.min.js"></script>
+<script type="importmap">
+{ "imports": {
+    "three": "./vendor/three.module.js"
+} }
+</script>
+</head>
+<body>
+<header class="masthead">
+  <div class="title-block">
+    <h1>Epigenetic priming in the epiblast</h1>
+    <p class="subtitle">Single-nucleus chromatin accessibility of the pre-gastrulation mouse epiblast (E6.5) and live imaging of cardiac mesoderm progenitors.</p>
+  </div>
+  <nav class="tabs" role="tablist" aria-label="Sections">
+    <button role="tab" aria-selected="true" data-tab="overview">Clusters</button>
+    <button role="tab" aria-selected="false" data-tab="peaks">Peaks</button>
+    <button role="tab" aria-selected="false" data-tab="motifs">Motifs</button>
+    <button role="tab" aria-selected="false" data-tab="genome">Genome browser</button>
+    <button role="tab" aria-selected="false" data-tab="imaging">Live imaging</button>
+    <button role="tab" aria-selected="false" data-tab="about">Data and code</button>
+  </nav>
+</header>
+
+<main>
+  <!-- Clusters -->
+  <section id="overview" class="panel active" role="tabpanel">
+    <div class="two-col">
+      <figure class="plot-card">
+        <figcaption>
+          <h2>Whole embryo</h2>
+          <p>7,283 nuclei from 38 pooled E6.5 embryos. Colour by
+            <select id="embryoColor" aria-label="Colour whole-embryo nuclei by">
+              <option value="cluster">global cluster</option>
+              <option value="annotation">label transfer</option>
+            </select>
+          </p>
+        </figcaption>
+        <canvas id="umapEmbryo" class="umap" aria-label="UMAP of all nuclei"></canvas>
+        <ul class="legend" id="legendEmbryo"></ul>
+      </figure>
+      <figure class="plot-card">
+        <figcaption>
+          <h2>Epiblast</h2>
+          <p>5,573 epiblast nuclei (GC0, GC1, GC4) reclustered into C0–C4. Click a cluster to highlight it.</p>
+        </figcaption>
+        <canvas id="umapEpi" class="umap" aria-label="UMAP of epiblast nuclei"></canvas>
+        <ul class="legend" id="legendEpi"></ul>
+      </figure>
+    </div>
+    <div class="note">
+      <p>C2, C3 and C4 carry chromatin primed towards mesendoderm, mesoderm and neuroectoderm. C3 opens regulatory elements of mesoderm, vascular and heart genes, among them <em>Mesp1</em>, <em>Nfatc1</em>, <em>Notch1</em> and <em>Aplnr</em>. Try them in the Peaks tab.</p>
+    </div>
+  </section>
+
+  <!-- Peaks -->
+  <section id="peaks" class="panel" role="tabpanel" hidden>
+    <form class="search" id="peakForm">
+      <label for="peakQuery">Gene or region</label>
+      <input id="peakQuery" type="search" placeholder="Nfatc1, or chr18:80624873-80625770" autocomplete="off" list="geneList">
+      <datalist id="geneList"></datalist>
+      <button type="submit">Find peaks</button>
+      <span class="hint">Peaks are listed by distance to their closest gene. Marker peaks are labelled with their cluster.</span>
+    </form>
+    <div class="explorer">
+      <div class="peak-list-wrap">
+        <table class="peak-list" id="peakTable" aria-live="polite">
+          <thead><tr><th>Peak</th><th>Gene</th><th>Distance</th><th>Marker</th></tr></thead>
+          <tbody></tbody>
+        </table>
+      </div>
+      <figure class="plot-card">
+        <figcaption>
+          <h2 id="peakTitle">Choose a peak</h2>
+          <p>
+            <label><input type="radio" name="peakMode" value="smooth" checked> smoothed over 30 neighbours</label>
+            <label><input type="radio" name="peakMode" value="raw"> accessible nuclei only</label>
+            <button class="link" id="peakToGenome" disabled>Show in genome browser</button>
+          </p>
+        </figcaption>
+        <canvas id="umapPeak" class="umap" aria-label="Accessibility of the selected peak"></canvas>
+        <div class="bars" id="peakBars"></div>
+      </figure>
+    </div>
+  </section>
+
+  <!-- Motifs -->
+  <section id="motifs" class="panel" role="tabpanel" hidden>
+    <form class="search" id="motifForm">
+      <label for="motifQuery">Transcription factor motif</label>
+      <input id="motifQuery" type="search" placeholder="GATA4, EOMES, SOX9" autocomplete="off" list="motifList">
+      <datalist id="motifList"></datalist>
+      <button type="submit">Show activity</button>
+      <span class="hint">chromVAR deviation per nucleus, 841 JASPAR motifs.</span>
+    </form>
+    <figure class="plot-card wide">
+      <figcaption><h2 id="motifTitle">Choose a motif</h2></figcaption>
+      <canvas id="umapMotif" class="umap" aria-label="chromVAR motif activity"></canvas>
+      <div class="bars" id="motifBars"></div>
+    </figure>
+  </section>
+
+  <!-- Genome -->
+  <section id="genome" class="panel" role="tabpanel" hidden>
+    <p class="lede">Pseudobulk accessibility of the five epiblast clusters (mm10), with all epiblast peaks and the cluster marker peaks.</p>
+    <div id="igvDiv"></div>
+  </section>
+
+  <!-- Live imaging -->
+  <section id="imaging" class="panel" role="tabpanel" hidden>
+    <div class="imaging-head">
+      <p class="lede">Embryo KM1, imaged every 5 minutes by adaptive light-sheet microscopy from about E6.75 to E8.0. Each line is a tracked mesoderm progenitor, coloured by the fate it reached in the heart tube. Drag to rotate.</p>
+      <div class="controls">
+        <button id="playBtn" aria-pressed="false">Play</button>
+        <input id="timeSlider" type="range" min="0" max="320" value="320" aria-label="Time">
+        <output id="timeLabel"></output>
+        <label><input type="checkbox" id="showET" checked> <span class="swatch et"></span>Endothelial (ET)</label>
+        <label><input type="checkbox" id="showCM" checked> <span class="swatch cm"></span>Cardiomyocyte (CM)</label>
+      </div>
+    </div>
+    <div id="tracks3d" aria-label="3D cell tracks"></div>
+  </section>
+
+  <!-- About -->
+  <section id="about" class="panel prose" role="tabpanel" hidden>
+    <h2>Data and code</h2>
+    <p>Sendra M, McDole K, Temiño S, Relaño C, Jiménez-Carretero D, Guignard L, Keller PJ, Domínguez JN, Torres M. <em>Epigenetic priming in the epiblast anticipates the early divergence of endothelial progenitors.</em></p>
+    <ul>
+      <li>Raw snATAC-seq reads: ArrayExpress <a href="https://www.ebi.ac.uk/biostudies/arrayexpress/studies/E-MTAB-13802">E-MTAB-13802</a></li>
+      <li>Processed Seurat/Signac objects, fragments, cluster bigWigs and live-imaging data: figshare <a href="https://doi.org/10.6084/m9.figshare.35219221">10.6084/m9.figshare.35219221</a></li>
+      <li>Files used by this browser: <a href="https://huggingface.co/datasets/MiquelSendra/EpiLineagePriming">Hugging Face dataset</a></li>
+      <li>Analysis code: <a href="https://github.com/MiquelSendra/EpiLineagePriming">github.com/MiquelSendra/EpiLineagePriming</a></li>
+    </ul>
+    <h3>How the views are computed</h3>
+    <p>Peak accessibility shows the fragment count of each nucleus in the selected peak. The smoothed view averages, for every nucleus, the fraction of its 30 nearest neighbours on the UMAP in which the peak is accessible. Bars give the percentage of nuclei of each cluster with at least one fragment in the peak. Motif activity is the chromVAR deviation stored in the processed object. Genome tracks are size-factor-normalized cluster pseudobulks.</p>
+    <p>Contact: Miquel Sendra (miquel.SENDRA-ORTOLA@univ-amu.fr), Miguel Torres (mtorres@cnic.es)</p>
+  </section>
+</main>
+<div id="status" role="status" aria-live="polite"></div>
+<script type="module" src="app.js"></script>
+</body>
+</html>
