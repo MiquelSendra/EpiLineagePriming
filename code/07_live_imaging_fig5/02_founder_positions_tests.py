@@ -1,11 +1,11 @@
-"""Fig. 5C / data S9 — position of fate-assigned progenitors at the first time point.
+"""Fig. 5 (founder positions; statistics in the Fig. 5 legend and supplementary text) / data S9 — position of fate-assigned progenitors at the first time point.
 
 For each embryo (KM1, KM2): two-sided Mann–Whitney tests between endothelial-fated (ET) and
 cardiomyocyte-fated (CM) founders along each image axis, plus two label-permutation tests
 (10,000 permutations within embryo): ET–CM centroid separation, and the fraction of founders
 whose nearest neighbour shares their fate.
 
-Inputs : <ROOT>/live_imaging/KM1/KM1_tracking.xlsx, <ROOT>/live_imaging/KM2/KM2_tracking_extended_v2.xlsx
+Inputs : <ROOT>/live_imaging/tracking/KM1_tracks_positions.xlsx, KM2_tracks_positions.xlsx (figshare)
 Outputs: <ROOT>/results/fig5/{Fig5_t0_positions,Fig5_t0_axis_tests,Fig5_t0_permutation_tests}.csv
 Published: KM1 n = 12 ET / 6 CM, KM2 3 / 5; permutation p = 0.64 (KM1), 0.47 (KM2).
 """
@@ -16,8 +16,8 @@ from scipy.spatial.distance import cdist
 sys.path.insert(0, "code/00_utils"); from paths import p
 
 out = p("results", "fig5"); os.makedirs(out, exist_ok=True)
-files = {"KM1": p("live_imaging", "KM1", "KM1_tracking.xlsx"),
-         "KM2": p("live_imaging", "KM2", "KM2_tracking_extended_v2.xlsx")}
+files = {"KM1": p("live_imaging", "tracking", "KM1_tracks_positions.xlsx"),
+         "KM2": p("live_imaging", "tracking", "KM2_tracks_positions.xlsx")}
 t0 = []
 for emb, f in files.items():
     d = pd.read_excel(f)

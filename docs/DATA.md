@@ -21,7 +21,7 @@ that download data themselves.
 | `data/snATACseq/fragments.tsv.gz` (+ `.tbi`) | Fragment file | figshare (`E6.5_snATACseq_fragments.tsv.gz`) |
 | `data/Epiblast/Sendra_C0.bw` … `Sendra_C4.bw` | Cluster pseudobulk coverage, mm10 | figshare (`E6.5_scATAC_C*.bw`) |
 | raw reads | snATAC-seq FASTQ | ArrayExpress E-MTAB-13802 |
-| `live_imaging/KM1/`, `live_imaging/KM2/` | Tracking tables (MaMuT export with distances to endoderm), windowed parameter tables, mixed-model results | figshare (`Live_imaging/`) |
+| `live_imaging/tracking/` | MaMuT lineage files (KM1, KM2), track positions, distance to endoderm, migration parameters, mixed-model table | figshare (`Live_imaging/tracking/`) |
 | `live_imaging/MS1`, `MS2` | Light-sheet image data (BigDataViewer h5/xml) | figshare (`Live_imaging/`) |
 
 After downloading, re-point the fragment file stored inside each Seurat object with Signac `UpdatePath()`.

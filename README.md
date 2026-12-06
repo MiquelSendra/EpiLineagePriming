@@ -80,10 +80,12 @@ published numbers it should reproduce in its header.
 - Files whose header says **PROVENANCE** were extracted from an interactive analysis session
   (cells concatenated in run order). They document exactly what produced the panel but have not
   yet been re-run from a clean checkout.
-- Known missing pieces, to be added: the chromVAR / motif-enrichment run on the epiblast object
-  (the notebook loads the precomputed result), the GO enrichment behind Fig. 2A, and the
-  mixed-model helper `LinearMixModel_UnivDJC_nowarn_v2.R` used by
-  `07_live_imaging_fig5/01_track_parameters_and_lmm.Rmd`.
+- `07_live_imaging_fig5/LinearMixModel_UnivDJC_nowarn_v2.R` reproduces the published mixed-model
+  table (`KM1_lmm_results_ns5.csv` on figshare) to within 1e-4 in every coefficient and
+  confidence limit; `02_founder_positions_tests.py` and `03_plot_fig5_panels.py` reproduce data S9
+  exactly from the deposited tracking tables.
+- The Gene Ontology overlap of Fig. 2A was run on the MSigDB web tool; `09_go_overlap_C3_genes.R`
+  writes the gene list that was submitted.
 
 ## Interactive browser
 

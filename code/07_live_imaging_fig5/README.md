@@ -12,9 +12,12 @@ Distance to the endoderm (`DistBorder*` columns) was computed in MATLAB R2022b (
 distance transform of the thresholded endoderm in each isotropically rescaled volume) and is
 already included in the tracking tables on figshare.
 
-**Required helper not yet in the repository:** `LinearMixModel_UnivDJC_nowarn_v2.R`
-(D. Jiménez-Carretero), sourced by step 1. Steps 2–3 and the published model table do not
-need it.
+`LinearMixModel_UnivDJC_nowarn_v2.R` fits, for each parameter, `scale(y) ~ cell_type *
+ns(timepoint, 5) + (1 + ns(timepoint, 5) || node_id)` (lme4/lmerTest, Satterthwaite p values, Wald
+95% intervals). It reproduces the published model table to within 1e-4.
+
+Inputs are the tracking tables in figshare `Live_imaging/tracking/` (see its README), placed in
+`<EPIPRIME_ROOT>/live_imaging/tracking/`.
 
 **Multiple testing:** the adjusted p values in `stat_lmer_ns5.csv` (`pval.adj`, used for the
 magenta points in Fig. 5G and in data S9) are Holm-adjusted across all 1,398 coefficients of

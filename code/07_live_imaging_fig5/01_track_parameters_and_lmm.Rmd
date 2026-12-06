@@ -65,9 +65,11 @@ library(tidyverse)
 
 ```{r include=FALSE}
 # Data root (see docs/DATA.md): live-imaging tables from figshare 10.6084/m9.figshare.35219221
-path_track <- file.path(Sys.getenv("EPIPRIME_ROOT", getwd()), "live_imaging", "KM1")
-file_track <- "KM1_tracking_extended_withDists.csv"
-tcells <- read.csv(file.path(path_track, file_track))
+# Tracking tables from figshare 10.6084/m9.figshare.35219221 (Live_imaging/tracking)
+path_track <- file.path(Sys.getenv("EPIPRIME_ROOT", getwd()), "live_imaging", "tracking")
+file_track <- "KM1"
+alltracks_file <- "KM1_tracks_positions_distance_to_endoderm.csv"  # tracks + distance to endoderm
+if (file.exists(file.path(path_track, file_track))) tcells <- read.csv(file.path(path_track, file_track))
 ```
 
 
@@ -142,8 +144,8 @@ ids_final <- tcells_rep$node_id[which(is.na(tcells_rep$successorsNum))]
 
 ```{r include=FALSE}
 
-if (file.exists(file.path(path_track, paste0(file_track,"_alltracks.csv")))){
-  tcells_final2 <- read.csv(file.path(path_track, paste0(file_track,"_alltracks.csv")),
+if (file.exists(file.path(path_track, alltracks_file))){
+  tcells_final2 <- read.csv(file.path(path_track, alltracks_file),
                             row.names = 1)
 }else{
   tcells_final <- tcells_rep[tcells_rep$node_id %in% ids_final,]
@@ -176,8 +178,8 @@ if (file.exists(file.path(path_track, paste0(file_track,"_alltracks.csv")))){
 
 
 ```{r}
-if (file.exists(file.path(path_track, paste0(file_track,"_alltracks.csv")))){
-  tcells_final2 <- read.csv(file.path(path_track, paste0(file_track,"_alltracks.csv")),
+if (file.exists(file.path(path_track, alltracks_file))){
+  tcells_final2 <- read.csv(file.path(path_track, alltracks_file),
                             row.names = 1)
 }else{
     
@@ -190,7 +192,7 @@ if (file.exists(file.path(path_track, paste0(file_track,"_alltracks.csv")))){
     with(tcells_final2, order(timepoint,node_id)),
   ]
 
-  write.csv(tcells_final2,file.path(path_track, paste0(file_track,"_alltracks.csv")))
+  write.csv(tcells_final2,file.path(path_track, alltracks_file))
 }
 ```
 
@@ -378,7 +380,7 @@ other_measures <- c("displacementVector")
 ## Read converted tracks
 
 ```{r}
-tcells_final3 <- read.csv(file.path(path_track, paste0(file_track,"_alltracks.csv")),row.names = 1)
+tcells_final3 <- read.csv(file.path(path_track, alltracks_file),row.names = 1)
 ``` 
 
 ### Solving problems
@@ -691,7 +693,10 @@ numsplines <- 5
 
 
 ```{r include=FALSE}
-source(file.path(Sys.getenv("EPIPRIME_REPO", "."), "code", "07_live_imaging_fig5", "LinearMixModel_UnivDJC_nowarn_v2.R"))  # helper by D. Jiménez-Carretero, see README
+source(file.path(Sys.getenv("EPIPRIME_REPO", "."), "code", "07_live_imaging_fig5", "LinearMixModel_UnivDJC_nowarn_v2.R"))
+# one row per track and timepoint, one column per parameter x sub-track width
+dt.ord2 <- final_table_timepoints_TOT_wide %>% dplyr::arrange(node_id, timepoint)
+long.vars <- setdiff(colnames(dt.ord2), c("cell_type", "node_id", "timepoint", "t"))
 all.reslmm <- LinearMixModel_UnivDJC_nowarn_v2(data = dt.ord2,
                                time.var = "timepoint",
                                effect.var = "cell_type",

@@ -1,4 +1,5 @@
-"""Fig. 5C–G panels (assembled with the microscopy panels A–B in Illustrator).
+"""Fig. 5 data panels (assembled in Illustrator; letters below are this script's, the published
+figure shows the time courses as panel D and the model coefficients as panel E).
 
 C  founder positions at t = 0 (two projections per embryo)
 D–F migration speed, straightness and distance to the endoderm over time (w = 60; thin lines
@@ -7,8 +8,8 @@ G  ET − CM interaction coefficients of the linear mixed-effects models (w = 70
     windows); magenta = adjusted p < 0.05 (Holm, across all tests in the model table)
 
 Inputs : results/fig5/Fig5_t0_positions.csv (step 02)
-         live_imaging/KM1/KM1_tracking_extended_withDists.csv_final_table_timepoints_W60_wide_clean_nodups.csv
-         live_imaging/KM1/stat_lmer_ns5.csv  (step 01)
+         live_imaging/tracking/KM1_migration_parameters_w60.csv
+         live_imaging/tracking/KM1_lmm_results_ns5.csv  (step 01)
 Outputs: results/fig5/Fig5_timecourses.csv.gz, Fig5_lmm.csv, figures/Fig5_panelsC_G.{pdf,svg,png}
 """
 import sys, os
@@ -22,15 +23,14 @@ from figure_style import apply_figure_style, panel_letter, set_frame, CM_COLOR, 
 
 out = p("results", "fig5"); os.makedirs(out, exist_ok=True); os.makedirs(p("figures"), exist_ok=True)
 t0 = pd.read_csv(os.path.join(out, "Fig5_t0_positions.csv"))
-w = pd.read_csv(p("live_imaging", "KM1",
-    "KM1_tracking_extended_withDists.csv_final_table_timepoints_W60_wide_clean_nodups.csv"))
+w = pd.read_csv(p("live_imaging", "tracking", "KM1_migration_parameters_w60.csv"))
 w["hours"] = w.timepoint * 5 / 60.0                       # 5-min frames
 PARS = [("speed_win60", "Speed", "µm h$^{-1}$"), ("straightness_win60", "Straightness", "displ. / path"),
         ("DistBorderMean_win60", "Distance to endoderm", "µm")]
 w[["cell_type", "node_id", "timepoint", "hours"] + [c for c, _, _ in PARS]] \
     .to_csv(os.path.join(out, "Fig5_timecourses.csv.gz"), index=False, compression="gzip")
 
-st = pd.read_csv(p("live_imaging", "KM1", "stat_lmer_ns5.csv"))
+st = pd.read_csv(p("live_imaging", "tracking", "KM1_lmm_results_ns5.csv"))
 st["base"] = st.Param.str.replace(r"_win\d+$", "", regex=True)
 st["win"] = st.Param.str.extract(r"_win(\d+)$").astype(float)
 st["time_window"] = st.Effect.str.extract(r"ns\(timepoint, 5\)(\d)").astype(float)
