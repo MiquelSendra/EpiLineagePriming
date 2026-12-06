@@ -1,0 +1,809 @@
+---
+title: "Fig. 5 — migration parameters and linear mixed-effects models (ET vs CM)"
+author: "MS inspired in DJC "
+date: "Start 2023-10-03 last update 2026-03-17"
+output:
+  html_document: 
+    number_sections: yes
+    self_contained: yes
+    theme: united
+    toc: yes
+    toc_depth: 6
+    toc_float:
+      collapsed: no
+urlcolor: blue
+classoption: a4paper
+header-includes:
+- \usepackage{graphicx}
+- \usepackage{float}
+- \usepackage{pdflscape}
+- \newcommand{\blandscape}{\begin{landscape}}
+- \newcommand{\elandscape}{\end{landscape}}
+---
+
+
+
+<!--
+Provenance: derived from the 4D tracking notebook used since the bioRxiv version
+(branch biorxiv-2024, preprocessing_scripts/4D_tracking_behaviors_v2.Rmd). Everything after the
+linear mixed-effects models (feature-table cleaning, PCA/clustering, t-SNE/UMAP behaviour
+classes) was removed: that analysis is not part of this paper.
+
+Multiple-testing note: `pval.adj` below is Holm-adjusted across all parameters x windows x
+spline terms (1,398 tests); this is the column reported for Fig. 5G and data S9.
+-->
+
+# DATA
+
+
+```{r pack2, message=FALSE, warning=FALSE, include=FALSE}
+library( celltrackR )
+library( ggplot2 )
+library(dplyr)
+library(stringr)
+library(tidyr)
+library(plyr)
+library(Seurat)
+library(pals)
+library(DataExplorer)
+library(gridExtra)
+library(kneedle)
+library(clustree)
+library(lme4)
+library(lmerTest)
+library(margins)
+library(ComplexHeatmap)
+library(scatterplot3d)
+library(fractaldim)
+library(tidyverse)
+
+```
+
+
+
+
+
+```{r include=FALSE}
+# Data root (see docs/DATA.md): live-imaging tables from figshare 10.6084/m9.figshare.35219221
+path_track <- file.path(Sys.getenv("EPIPRIME_ROOT", getwd()), "live_imaging", "KM1")
+file_track <- "KM1_tracking_extended_withDists.csv"
+tcells <- read.csv(file.path(path_track, file_track))
+```
+
+
+```{r setup, include=FALSE}
+dir.create(file.path(path_track,"Plots"),recursive = T)
+
+knitr::opts_chunk$set(
+  fig.path = paste0(file.path(path_track,"Plots"),'/'), # "Plots/",#
+  dev = c("jpeg", "postscript"),
+  echo = F,
+  fig.align = "center",
+  fig.pos = "H",
+  fig.width = 7,
+  fig.height = 4.3,
+  fig.retina = 2*300/92,
+  dpi=92,
+  message = F,
+  warning = F,
+  comment = NA
+)
+
+```
+
+
+
+```{r}
+knitr::kable(head(tcells,20), 
+             caption = paste0("(Exemplary) Input data: ", nrow(tcells), " x ", ncol(tcells)),
+             row.names = T,
+             digits = 100,
+             booktabs = TRUE, 
+             longtable = TRUE) %>%
+      kableExtra::kable_styling(latex_options = c("hold_position","repeat_header"),
+                    fixed_thead = TRUE,
+                    bootstrap_options = c("striped", "hover", "condensed", "responsive"),
+                    position = "center") %>%
+  kableExtra::scroll_box(height = "400px")
+
+```
+
+
+\
+
+# Parse data
+
+
+* Parse predecessors and successors
+* Select cells that are final points (no successors)
+* Repeat process for each final cell to create independent tracks
+
+```{r}
+tcells_rep <- tcells %>% 
+  dplyr::mutate(successorsNum = str_replace_all(.$successors,'\\[|\\]','')) %>%
+  tidyr::separate_rows(successorsNum,sep = ', ',convert = T) %>% 
+  dplyr::mutate(predecessorsNum = str_replace_all(.$predecessors,'\\[|\\]','')) %>%
+  tidyr::separate_rows(predecessorsNum,sep = ', ',convert = T)
+     
+tcells_rep <- tcells_rep %>% dplyr::select(!c(successors,predecessors))
+```
+
+
+
+
+
+```{r}
+#End points = no successor
+ids_final <- tcells_rep$node_id[which(is.na(tcells_rep$successorsNum))]
+
+```
+
+
+
+```{r include=FALSE}
+
+if (file.exists(file.path(path_track, paste0(file_track,"_alltracks.csv")))){
+  tcells_final2 <- read.csv(file.path(path_track, paste0(file_track,"_alltracks.csv")),
+                            row.names = 1)
+}else{
+  tcells_final <- tcells_rep[tcells_rep$node_id %in% ids_final,]
+  
+  n_final_cells <- length(ids_final)
+  
+  for (id in ids_final){
+    print(paste0("Processing cell ", which(ids_final==id), " out of ", length(ids_final)))
+    new_timepoints <- id
+    new_trackname <- tcells_rep$track_name[which(tcells_rep$node_id == id)][1]
+    while (length(new_timepoints)>0){
+      
+      id2 <- new_timepoints[1]
+      new_timepoints <- new_timepoints[-1]
+      tcells_i <- tcells_rep[which(tcells_rep$successorsNum == id2),]
+      
+      new_timepoints <- append(new_timepoints, tcells_i$node_id)
+      
+      tcells_i$node_id <- id
+      tcells_i$track_name <- new_trackname
+  
+      tcells_final <- rbind(tcells_final, tcells_i)
+    }
+    
+  }
+}
+
+```
+
+
+
+```{r}
+if (file.exists(file.path(path_track, paste0(file_track,"_alltracks.csv")))){
+  tcells_final2 <- read.csv(file.path(path_track, paste0(file_track,"_alltracks.csv")),
+                            row.names = 1)
+}else{
+    
+  tcells_final2 <- tcells_final
+  tcells_final2$successorsNum <- NULL
+  tcells_final2$predecessorsNum <- NULL
+  tcells_final2 <- tcells_final2[!duplicated(tcells_final2), ]
+  
+  tcells_final2 <- tcells_final2[
+    with(tcells_final2, order(timepoint,node_id)),
+  ]
+
+  write.csv(tcells_final2,file.path(path_track, paste0(file_track,"_alltracks.csv")))
+}
+```
+
+
+
+```{r}
+knitr::kable(head(tcells_final2[with(tcells_final2, order(node_id,timepoint)),]
+                  ,500), 
+             caption = paste0("All tracks [",
+                              nrow(tcells_final2),
+                              " x ",
+                              ncol(tcells_final2),
+                              "] (first 500 rows)"
+             ),
+             row.names = T,
+             digits = 100,
+             booktabs = TRUE, 
+             longtable = TRUE) %>%
+      kableExtra::kable_styling(latex_options = c("hold_position","repeat_header"),
+                    fixed_thead = TRUE,
+                    bootstrap_options = c("striped", "hover", "condensed", "responsive"),
+                    position = "center") %>%
+  kableExtra::scroll_box(height = "400px")
+
+
+
+
+```
+
+
+
+
+\
+
+# Convert to tracks
+
+```{r}
+if (file.exists(file.path(path_track, paste0(file_track,"_trackcells.rds")))){
+  trackcells <- readRDS(file.path(path_track, paste0(file_track,"_trackcells.rds")))
+}else{
+  cellpops <- unique(tcells_final2$cell_type)
+  
+  trackcells <- lapply(unique(tcells_final2$cell_type), FUN = function(x){
+    as.tracks(tcells_final2[tcells_final2$cell_type==x,]
+              ,id.column = 1
+              ,time.column = 7
+              ,pos.columns = 3:5)
+  })
+  names(trackcells) <- unique(tcells_final2$cell_type)
+  
+  saveRDS(trackcells,file = file.path(path_track, 
+                           paste0(file_track,"_trackcells.rds")))
+}
+
+```
+
+
+
+
+```{r eval=FALSE, fig.asp=1, include=FALSE}
+plot( trackcells$CM, main = "CM", lwd=2, cex=0.75,
+      col=alpha(as.factor(1:length(trackcells$CM)), 0.2) )
+legend("topright", inset=c(-0.2,0), legend=names(trackcells$CM), col=colors()[as.factor(1:length(trackcells$CM))])
+```
+
+\
+
+## 2D track visualization
+
+
+```{r, fig.asp=1}
+
+old_par  <- par()
+par(mar=c(5, 4, 4, 8), xpd=TRUE, cex = 1)
+
+plot( trackcells$CM, main = "CM", lwd=1, cex=0.25, pch.start = 1, pch.end = NULL, pch=19,
+      col=alpha(as.factor(1:length(trackcells$CM)),0.7) ) 
+par(cex = 0.5)
+legend("topright", inset=c(-0.2,0), legend=names(trackcells$CM), pch=19, col=as.factor(1:length(trackcells$CM)))
+
+par(mar=old_par$mar, xpd=old_par$xpd, cex=old_par$cex)
+
+par(mar=c(5, 4, 4, 8), xpd=TRUE, cex = 1)
+plot( trackcells$ET, main = "ET", lwd=1, cex=0.25, pch.start = 1, pch.end = NULL, pch=19,
+      col=alpha(as.factor(1:length(trackcells$ET)),0.7) ) 
+par(cex = 0.5)
+legend("topright", inset=c(-0.2,0), legend=names(trackcells$ET), pch=19, col=as.factor(1:length(trackcells$ET)))
+
+par(mar=old_par$mar, xpd=old_par$xpd, cex=old_par$cex)
+
+```
+
+
+\
+
+## 3D track visualization
+
+
+### Complete tracks
+
+```{r, fig.asp=1}
+plot3d( trackcells$CM, main = "CM", tick.marks = FALSE,)
+plot3d( trackcells$ET, main = "ET", tick.marks = FALSE) 
+```
+
+\
+
+
+Plotting the tracks with the same coordinate system:
+
+```{r, fig.asp=1}
+plot3d( trackcells$CM, main = "CM", tick.marks = FALSE,xlim = c(floor(min(tcells_final2$X)),ceiling(max(tcells_final2$X))),
+                    ylim = c(floor(min(tcells_final2$Y)),ceiling(max(tcells_final2$Y))),
+                    zlim = c(floor(min(tcells_final2$Z)),ceiling(max(tcells_final2$Z)))
+)
+plot3d( trackcells$ET, main = "ET", tick.marks = FALSE,xlim = c(floor(min(tcells_final2$X)),ceiling(max(tcells_final2$X))),
+                     ylim = c(floor(min(tcells_final2$Y)),ceiling(max(tcells_final2$Y))),
+                     zlim = c(floor(min(tcells_final2$Z)),ceiling(max(tcells_final2$Z)))
+)
+```
+
+\
+
+### Initial and final positions
+
+```{r, fig.asp=1}
+
+plot3d( lapply(trackcells$CM, FUN= function(x) x[c(1:2,(max(dim(x)[1])-1):(max(dim(x)[1]))),]), main = "CM", tick.marks = FALSE,)
+plot3d( lapply(trackcells$ET, FUN= function(x) x[c(1:2,(max(dim(x)[1])-1):(max(dim(x)[1]))),]), main = "ET", tick.marks = FALSE,)
+```
+
+\
+
+
+Plotting the tracks with the same coordinate system:
+
+```{r, fig.asp=1}
+
+plot3d( lapply(trackcells$CM, FUN= function(x) x[c(1:2,(max(dim(x)[1])-1):(max(dim(x)[1]))),]), 
+        main = "CM", tick.marks = FALSE,
+        xlim = c(floor(min(tcells_final2$X)),ceiling(max(tcells_final2$X))),
+        ylim = c(floor(min(tcells_final2$Y)),ceiling(max(tcells_final2$Y))),
+        zlim = c(floor(min(tcells_final2$Z)),ceiling(max(tcells_final2$Z)))
+        )
+plot3d( lapply(trackcells$ET, FUN= function(x) x[c(1:2,(max(dim(x)[1])-1):(max(dim(x)[1]))),]), 
+        main = "ET", tick.marks = FALSE,
+        xlim = c(floor(min(tcells_final2$X)),ceiling(max(tcells_final2$X))),
+        ylim = c(floor(min(tcells_final2$Y)),ceiling(max(tcells_final2$Y))),
+        zlim = c(floor(min(tcells_final2$Z)),ceiling(max(tcells_final2$Z)))
+        )
+```
+
+\
+
+
+# Tracking Analysis
+
+
+```{r}
+all_measures_instant <- c("speed",
+                  "displacement",
+                  "squareDisplacement",
+                  "displacementRatio",
+                  "outreachRatio",
+                  "straightness",
+                  "asphericity",
+                  "overallAngle",
+                  "meanTurningAngle",
+                  "overallDot",
+                  "overallNormDot",
+                  "fractalDimension"
+                  )
+
+all_measures_track <- c("trackLength",
+                        #"duration",
+                        "maxDisplacement",
+                        "hurstExponent"
+)
+
+other_measures <- c("displacementVector")
+```
+
+
+
+## Read converted tracks
+
+```{r}
+tcells_final3 <- read.csv(file.path(path_track, paste0(file_track,"_alltracks.csv")),row.names = 1)
+``` 
+
+### Solving problems
+
+There are some cells that has more than 1 coordinate in the same timepoint!!!
+
+
+```{r}
+idx_dup <- which(duplicated(tcells_final3[,c("node_id","timepoint")]) | 
+                   duplicated(tcells_final3[,c("node_id","timepoint")], fromLast = TRUE))
+tcells_final3_dup <- tcells_final3[idx_dup,]
+```
+
+```{r}
+knitr::kable(tcells_final3_dup, 
+              caption = "Cells with inconsistent information",
+              row.names = T,
+              digits = 100,
+              booktabs = TRUE, 
+              longtable = TRUE) %>%
+       kableExtra::kable_styling(latex_options = c("hold_position","repeat_header"),
+                     fixed_thead = TRUE,
+                     bootstrap_options = c("striped", "hover", "condensed", "responsive"),
+                     position = "center") %>%
+   kableExtra::scroll_box(height = "400px")
+```
+
+\
+
+We are correcting this temporarily by keeping the first element
+
+```{r}
+tcells_final4 <- tcells_final3[!duplicated(tcells_final3[,c("node_id","timepoint")]),]
+rownames(tcells_final4) <- NULL
+```
+
+
+```{r}
+knitr::kable(head(tcells_final4,500), 
+             caption = paste0("All corrected tracks [",
+                              nrow(tcells_final4),
+                              " x ",
+                              ncol(tcells_final4),
+                              "] (first 500 rows)"
+             ),
+              digits = 100,
+              row.names = TRUE,
+              booktabs = TRUE, 
+              longtable = TRUE) %>%
+       kableExtra::kable_styling(latex_options = c("hold_position","repeat_header"),
+                     fixed_thead = TRUE,
+                     bootstrap_options = c("striped", "hover", "condensed", "responsive"),
+                     position = "center") %>%
+   kableExtra::scroll_box(height = "400px")
+```
+
+
+
+```{r}
+
+cellpops <- unique(tcells_final4$cell_type)
+
+trackcellsOK <- lapply(unique(tcells_final4$cell_type), FUN = function(x){
+  as.tracks(tcells_final4[tcells_final4$cell_type==x,]
+            ,id.column = 1
+            ,time.column = 7
+            ,pos.columns = 3:5)
+})
+names(trackcellsOK) <- unique(tcells_final4$cell_type)
+
+```
+
+```{r}
+trackcells_sub <- trackcellsOK
+```
+
+\
+
+## Compute measurements using different temporal windows
+
+Temporal windows:
+
+* Define all subtracks of size w (number of timepoints or steps) for each cell
+* Compute all measurements for all those subtracks
+* Assign output values for the subtrack of cell X using a row in the table, determined by:
+    * node_id: Cell X
+    * timepoint: starting point of the subtrack
+    * window: w, the length of the subtrack
+    
+Measurements for each subtrack:
+
+* **trackLength**: sums up the distances between subsequent positions; in other words, it estimates the length of the underlying subtrack by linear interpolation (usually an underestimation)
+* **duration**: time elapsed between first and last positions of the subtrack
+* **maxDisplacement**: maximal Euclidean distance of any position on the subtrack from the first position
+* **speed**: trackLength/duration
+* **displacement**: Euclidean distance between the track starting and endpoints
+* **squareDisplacement**: squared Euclidean distance between the track starting and endpoints
+* **displacementRatio**: displacement/maxDisplacement (values between 0 and 1, where 1 means a perfectly straight track)
+* **outreachRatio**: maxDisplacement/trackLength (values between 0 and 1, where 1 means a perfectly straight track)
+* **straightness**: displacement/trackLength (values between 0 and 1, where 1 means a perfectly straight track)
+* **asphericity**: a different appraoch to measure straightness, that computes the asphericity of the set of positions on the subtrack _via_ the length of its principal components (number between 0 and 1, with higher values indicating straighter tracks). Unlike straightness, however, asphericity ignores back-and-forth motion of the object, so something that bounces between two positions will have low straightness but high asphericity. We define the asphericity of every track with two or fewer positions to be 1.
+* **overallAngle**: angle (degrees) between the first and the last segment of the given track. Angles are measured symmetrically, thus the return values range from 0 to pi; for instance, both a 90 degrees left and right turns yield the same value pi/2 radians.
+* **meanTurningAngle**: averages the overallAngle over all adjacent segments of a given track; a low meanTurningAngle indicates high persistence of orientation, whereas for an uncorrelated random walk we expect 90 degrees. Note that angle measurements will yield NA values for tracks in which two subsequent positions are identical.
+* **overallDot**: computes the dot product between the first and the last segment of the given track.
+* **overallNormDot**: computes the dot product between the unit vectors along the first and the last segment of the given track. These two functions may be useful to generate autocovariance plots.
+* **fractalDimension**: fractal dimension is a mathematical concept used to describe the complexity of self-similar patterns or structures, such as fractals. It is a measure of how much detail or irregularity is present in a pattern or structure. This function estimates the fractal dimension of a track using the function fd.estim.boxcount, which involves dividing the cell trajectories into smaller and smaller boxes of a given size, counting the number of boxes that contain part of the trajectory, and then using this information to estimate the fractal dimension. In general, a higher fractal dimension can indicate that the cell track is more complex or irregular, and may be more invasive or aggressive. Conversely, a lower fractal dimension may indicate a more regular or uniform track shape, and may be associated with less invasive or aggressive behavior.
+
+NOTE: With increasing window sizes, the number of available timepoints per cell decrease, since we can not create subtracks of length w starting in the last w timepoints.
+
+\
+
+```{r}
+multiple.func2 <- function(x) {
+      c(trackLength = trackLength(x), 
+        #duration = duration(x), 
+        maxDisplacement = maxDisplacement(x),
+        speed = speed(x),
+        displacement = displacement(x),
+        squareDisplacement = squareDisplacement(x),
+        displacementRatio = displacementRatio(x),
+        outreachRatio = outreachRatio(x),
+        straightness = straightness(x),
+        asphericity = asphericity(x),
+        overallAngle = pracma::rad2deg(overallAngle(x)),
+        meanTurningAngle = pracma::rad2deg(meanTurningAngle(x)),
+        overallDot = overallDot(x),
+        overallNormDot = overallNormDot(x),
+        fractalDimension = fractalDimension(x)
+        )
+}
+```
+
+
+```{r}
+
+if (file.exists(file.path(path_track, paste0(file_track,"_final_table_timepoints_TOT.csv")))){
+  final_table_timepoints_TOT <- read.csv(file = file.path(path_track, paste0(file_track,"_final_table_timepoints_TOT.csv")))
+}else{
+    
+  windows <- c(1,5,10,15,20,25,30,35,40,45,50,60,70,80,90,100)
+  
+  final_table_timepoints <- list()
+  for (w in windows){
+    print(paste0("Computing window = ", w))
+    kk <- sapply(subtracks(trackcells_sub$CM,w), multiple.func2)
+    kkt <- as.data.frame(t(kk)) %>% tibble::rownames_to_column("kk") %>% tidyr::separate(kk, c("node_id","t"))
+    realt <- unlist(lapply(trackcells_sub$CM, FUN = function(x) if (dim(x)[1]>w) x[1:(dim(x)[1]-w),"t"]))
+    kkt$timepoint <- realt
+    kkt$cell_type <- "CM"
+    kkt$window <- w
+    kkt <- kkt %>% dplyr::select(window, cell_type, node_id, timepoint, t, everything())
+    final_table_timepoints <- rbind(final_table_timepoints,kkt)
+    
+    # ET
+    kk <- sapply(subtracks(trackcells_sub$ET,w), multiple.func2)
+    kkt2 <- as.data.frame(t(kk)) %>% tibble::rownames_to_column("kk") %>% tidyr::separate(kk, c("node_id","t"))
+    realt <- unlist(lapply(trackcells_sub$ET, FUN = function(x) if (dim(x)[1]>w) x[1:(dim(x)[1]-w),"t"]))
+    kkt2$timepoint <- realt
+    kkt2$cell_type <- "ET"
+    kkt2$window <- w
+    kkt2 <- kkt2 %>% dplyr::select(window, cell_type, node_id, timepoint, t, everything())
+    final_table_timepoints <- rbind(final_table_timepoints,kkt2)
+  }
+  
+  final_table_timepoints2 <- list()
+  for (w in windows){
+    a <- tcells_final4 %>% group_by(cell_type,node_id) %>% arrange(node_id,timepoint) %>% filter(n()>=w) %>% mutate(window=w,DistBorderMean = c(zoo::rollmean(DistBorder,w), rep(NA,w-1)))
+    a <- a[!is.na(a$DistBorderMean),c("window","node_id","cell_type","timepoint","DistBorderMean")]
+    final_table_timepoints2 <- rbind(final_table_timepoints2,a)
+  }
+  
+  final_table_timepoints_TOT <- merge(final_table_timepoints, final_table_timepoints2)
+  
+  write.csv(final_table_timepoints_TOT,
+            row.names = FALSE,
+            file = file.path(path_track, paste0(file_track,"_final_table_timepoints_TOT.csv")))
+}
+
+```
+
+
+```{r}
+knitr::kable(head(final_table_timepoints_TOT,500), 
+             caption = paste0("Track Measurements using different windows [",
+                              nrow(final_table_timepoints_TOT),
+                              " x ",
+                              ncol(final_table_timepoints_TOT),
+                              "] (first 500 rows)"
+             ),
+              digits = 100,
+              row.names = TRUE,
+              booktabs = TRUE, 
+              longtable = TRUE) %>%
+       kableExtra::kable_styling(latex_options = c("hold_position","repeat_header"),
+                     fixed_thead = TRUE,
+                     bootstrap_options = c("striped", "hover", "condensed", "responsive"),
+                     position = "center") %>%
+   kableExtra::scroll_box(height = "400px")
+```
+
+\
+
+```{r}
+final_table_timepoints_TOT2 <- read.csv(file = file.path(path_track, paste0(file_track,"_final_table_timepoints_TOT.csv")))
+```
+
+
+## Plots by celltype (CM/ET)
+
+```{r, fig.asp=2.5}
+vars2plot <- colnames(final_table_timepoints_TOT2)[-c(1:5)]
+
+for (vars2plot_i in vars2plot){
+  kkmean <- final_table_timepoints_TOT2 %>% group_by(cell_type, timepoint, window) %>% summarise_at(vars2plot_i, mean)
+  h <- ggplot(final_table_timepoints_TOT2, aes(x=timepoint, color=cell_type)) + 
+    geom_line(aes_string(y=vars2plot_i, group="node_id"), alpha=0.3) +
+    geom_line(data = kkmean, aes_string(y=vars2plot_i), size=2) +
+    facet_wrap(~ window, ncol=2,scales = "free_y") + 
+    theme(legend.position="top")
+  print(h)
+}
+```
+
+
+\
+
+## Generate table by cell-timepoint
+
+Each measure using different window sizes will be different features (wide data).
+
+\
+
+```{r}
+
+if (file.exists(file.path(path_track, paste0(file_track,"_final_table_timepoints_TOT_wide.csv")))){
+  final_table_timepoints_TOT_wide <- read.csv(file = file.path(path_track, paste0(file_track,"_final_table_timepoints_TOT_wide.csv")))
+}else{
+  final_table_timepoints_TOT_wide <- final_table_timepoints_TOT2 %>% arrange(window,cell_type,node_id,timepoint) %>% tidyr::pivot_wider(names_from = "window", values_from = !c(window, cell_type, node_id, timepoint, t),names_prefix = paste0("win"))
+  
+  write.csv(final_table_timepoints_TOT_wide,
+            row.names = FALSE,
+            file = file.path(path_track, paste0(file_track,"_final_table_timepoints_TOT_wide.csv")))
+}
+
+
+```
+
+
+
+```{r}
+knitr::kable(head(final_table_timepoints_TOT_wide,200), 
+             caption = paste0("Cell-timepoints Track-based Measurements using different windows [",
+                              nrow(final_table_timepoints_TOT_wide),
+                              " x ",
+                              ncol(final_table_timepoints_TOT_wide),
+                              "] (first 200 rows)"
+             ),
+              digits = 100,
+              row.names = TRUE,
+              booktabs = TRUE, 
+              longtable = TRUE) %>%
+       kableExtra::kable_styling(latex_options = c("hold_position","repeat_header"),
+                     fixed_thead = TRUE,
+                     bootstrap_options = c("striped", "hover", "condensed", "responsive"),
+                     position = "center") %>%
+   kableExtra::scroll_box(height = "400px")
+```
+
+
+\
+
+
+
+# Statistical Analysis of longitudinal data
+
+We created a statistical model that takes into account longitudinal variables (same parameters measured at different times) and samples (measurements coming from the same cell).
+
+We used linear mixed-effects models for analysis of numerical temporal variables. lmer allow us to model the response variable in terms of time, cell type, and their interaction, including also random effects for longitudinal data.
+
+\
+
+## Non-linear Univariate Analysis of Numerical Longitudinal Data
+
+We have numerical longitudinal parameters: repeated measurements of a response variable (Y) over time (t) for multiple individuals (id).
+
+We want to test whether there is a difference in the average response over time between two cell types (CM vs ET).We use lmer to create a model that includes a fixed effect for cell_type, a fixed effect for timepoint, and their interaction, as well as (uncorrelated) random intercepts and slopes for time nested within each individual (node_id).
+
+We can observe in the plots representing mean curves of parameters in time, that the longitudinal variables are not changing linearly in time. For that reason, we decided to include natural cubic splines to model the potential non-linearities. Each spline captures a different segment/interval of the relationship between 'timepoint' and the outcome variable. We use splines with N degrees of freedom, dividing the temporal effect in N time slots, where we can test if the parameter is changing more or less between groups. The number of degrees of freedom determines the level of flexibility in the spline function. A higher number of degrees of freedom allows for more flexibility and can capture more complex patterns in the data. However, a larger number of degrees of freedom may also increase the risk of overfitting, especially when the sample size is limited. 
+
+Interpretation of model coefficients:
+
+- The coefficient for group will represent the difference in the average response between the cell_type ET and the reference one (CM) at time zero (i.e., the intercept).
+
+- For the natural cubic splines of age, there are N estimates, with the spline basis functions allowing for a non-linear relationship between timepoint and the response. The estimates/coefficients represent the expected change in the response variable per unit change in timepoint for each of the N splines, not taking into account the existence of different groups (cell_types). For instance 'ns(timepoint, 4)1' (it uses 4 splines to model 4 timeslots) will represent the change (positive=increase, negative=reduction) of the parameter in the first 25% of temporal window; 'ns(timepoint, 4)2' in the 2nd (25%-50%), and so on.
+
+- The interaction terms between cell_type and timepoint tests whether the change in the response over time differs between  two groups/cell_types (ET vs CM). For example, the coefficient for 'cell_typeET:ns(age, 4)1' represents the estimated difference in the rate of change of the response variable between cell_type=ET and the reference cell_type (CM) in the first temporal slot (1st 1/4). A positive/negative coefficient indicates that the response variable changes at a higher/slower rate in the cell_type=ET.
+
+
+The p-values associated with the coefficients indicate whether the estimated effects are statistically significant or not. A small p-value (typically below a certain significance level, e.g., 0.05) suggests that the associated coefficient is unlikely to be zero, indicating a significant effect. Conversely, a large p-value suggests that the associated coefficient may not be significantly different from zero.
+
+
+
+\
+
+
+```{r}
+numsplines <- 5
+```
+
+
+
+```{r include=FALSE}
+source(file.path(Sys.getenv("EPIPRIME_REPO", "."), "code", "07_live_imaging_fig5", "LinearMixModel_UnivDJC_nowarn_v2.R"))  # helper by D. Jiménez-Carretero, see README
+all.reslmm <- LinearMixModel_UnivDJC_nowarn_v2(data = dt.ord2,
+                               time.var = "timepoint",
+                               effect.var = "cell_type",
+                               id.var = "node_id",
+                               long.vars = long.vars,
+                               log.cont.vars = FALSE,
+                               norm.cont.vars = TRUE,
+                               cov.vars = NULL,
+                               cov.vars.interaction = "+", 
+                               param.cov.vars.interaction = "+",
+                               rem.vars = NULL,
+                               ns.time.var = numsplines, # df of splines use for time
+                               # subset.var = NULL,
+                               # subset.value = NULL,
+                               out.path = path_track
+                               )
+
+all.reslmm$pval.adj <- p.adjust(all.reslmm$pval,method = "holm")
+
+write.csv(all.reslmm, 
+        row.names = FALSE,
+        file.path(path_track,paste0("stat_lmer_ns",numsplines,".csv")))
+```
+
+```{r}
+
+
+all.reslmm2 <- all.reslmm %>% 
+  mutate_if(
+    is.numeric, 
+    function(x) {
+      if_else(
+        x > 50000 | x < 0.05,
+        formatC(x, digits = 2, format = "e", drop0trailing = TRUE),
+        formatC(x, digits = 2, format = "f", drop0trailing = TRUE)
+      )
+    }
+  )
+
+
+knitr::kable(all.reslmm2,#format_engr(all.reslmm, sigdig = 2, ambig_0_adj = TRUE),
+             caption = "Results",
+             digits = 3,
+             format = "html",
+             row.names = F,
+             booktabs = TRUE, 
+             longtable = TRUE) %>%
+      kableExtra::kable_styling(latex_options = c("hold_position","repeat_header"),
+                    fixed_thead = TRUE,
+                    bootstrap_options = c("striped", "hover", "condensed", "responsive"),
+                    position = "center") %>%
+  kableExtra::scroll_box(height = "400px")
+
+
+```
+
+\
+
+### Print Pvalues and Coefs
+
+Color represent coefficients, and significance levels (from adjusted p-values) are depicted in each cell: \*<0.05, \*\*<0.01. \*\*\*<0.001.
+
+\
+
+```{r, fig.asp=5, fig.width=4}
+df <- all.reslmm
+df$Param2 <- paste(df$Param, df$Effect, sep='.')
+rownames(df) <- df$Param2
+
+df_sig <- df[complete.cases(df), ]
+
+df_sig$signif_code <- ifelse(df_sig$pval.adj < 0.001, "***",
+                             ifelse(df_sig$pval.adj < 0.01, "**",
+                                    ifelse(df_sig$pval.adj < 0.05, "*", " ")))
+
+df_sig_split <- df_sig %>% group_split(Effect)
+
+df_sig2 <- df_sig_split[[1]][,"Param",drop=FALSE]
+for (df_sigaux in df_sig_split){
+  df_sigaux <- df_sigaux %>% as.data.frame() %>% column_to_rownames("Param")
+  df_sigaux <- df_sigaux[,c("Coef","Effect","signif_code"),drop=FALSE]
+  colnames(df_sigaux) <- paste(colnames(df_sigaux),unique(df_sigaux$Effect), sep=".")
+  df_sig2 <- cbind(df_sig2,df_sigaux)
+}
+
+col_fun <- circlize::colorRamp2(c(-2, 0, 2), c("blue", "white", "red"))
+
+# Create heatmap
+ht_map <- Heatmap(
+  as.matrix(df_sig2[,startsWith(colnames(df_sig2),"Coef"),drop=FALSE]),
+  name = paste0("Coefs", " - ",unique(df_sig2$Effect)),
+  col = col_fun,
+  row_names_gp = gpar(fontsize = 8),
+  column_names_gp = gpar(fontsize = 10),
+  cell_fun = function(j, i, x, y, width, height, fill) {
+    grid.text(df_sig2[i,gsub("Coef",
+                             "signif_code",
+                             colnames(df_sig2)[startsWith(colnames(df_sig2),"Coef")][j])], 
+              x = x, y = y, gp = gpar(fontsize = 10, col = "black"))
+  },
+  cluster_rows = FALSE,
+  cluster_columns = FALSE,
+  show_column_names = TRUE,
+  show_row_names = TRUE,
+  row_dend_reorder = FALSE,
+  column_dend_reorder = FALSE,
+  column_title = "Parameters"
+)
+
+draw(ht_map)
+
+```
+
+
+

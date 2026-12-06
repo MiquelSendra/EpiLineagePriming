@@ -1,0 +1,33 @@
+cff-version: 1.2.0
+message: "If you use this code, please cite the article."
+title: "EpiLineagePriming: code for 'Epigenetic priming in the epiblast anticipates the early divergence of endothelial progenitors'"
+type: software
+version: 2.0.0
+license: MIT
+repository-code: "https://github.com/MiquelSendra/EpiLineagePriming"
+authors:
+  - family-names: Sendra
+    given-names: Miquel
+  - family-names: McDole
+    given-names: Katie
+  - family-names: Temiño
+    given-names: Susana
+  - family-names: Relaño
+    given-names: Carlos
+  - family-names: Jiménez-Carretero
+    given-names: Daniel
+  - family-names: Guignard
+    given-names: Léo
+  - family-names: Keller
+    given-names: Philipp J.
+  - family-names: Domínguez
+    given-names: Jorge N.
+  - family-names: Torres
+    given-names: Miguel
+identifiers:
+  - type: doi
+    value: 10.6084/m9.figshare.35219221
+    description: "Processed snATAC-seq and live-imaging data (figshare)"
+  - type: doi
+    value: 10.1101/2024.01.11.575188
+    description: "bioRxiv preprint (code at branch biorxiv-2024)"

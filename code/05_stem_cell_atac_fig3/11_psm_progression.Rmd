@@ -1,0 +1,722 @@
+---
+title: "C3 Peak Dynamics Along Differentiation Progressions"
+subtitle: "Focused comparison of cardiomyocyte and presomitic mesoderm trajectories"
+output:
+  html_notebook:
+    toc: true
+    toc_depth: 3
+    number_sections: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  warning = FALSE,
+  message = TRUE,
+  fig.align = "center",
+  dpi = 300,
+  out.width = "100%"
+)
+options(stringsAsFactors = FALSE)
+```
+
+## 1. Aim
+
+This notebook answers one focused question first:
+
+**How do strict `C3` peaks behave along two differentiation progressions?**
+
+1. `ESC -> cardiomyocyte` (`PRJNA761997`)
+2. `EpiSC -> presomitic mesoderm` with `WT`, `Pbx1/2-DKO`, and `pMsgn1-mut` (`PRJEB41390`)
+
+The goal here is not to pool all metadata entries. It is to visualize how the `C3` program opens or closes along ordered developmental progressions, both:
+
+- at the **global C3 program** level
+- and **peak by peak / locus by locus** for later figure selection.
+
+## 2. Packages and Paths
+
+```{r packages}
+required_pkgs <- c(
+  "tidyverse", "readxl", "patchwork", "ComplexHeatmap", "circlize", "scales", "glue", "matrixStats", "svglite"
+)
+missing_required <- required_pkgs[!vapply(required_pkgs, requireNamespace, logical(1), quietly = TRUE)]
+if (length(missing_required) > 0) {
+  stop("Missing required packages: ", paste(missing_required, collapse = ", "))
+}
+
+suppressPackageStartupMessages({
+  library(tidyverse)
+  library(readxl)
+  library(patchwork)
+  library(ComplexHeatmap)
+  library(circlize)
+  library(scales)
+  library(glue)
+  library(matrixStats)
+  library(svglite)
+})
+
+ROOT_DIR <- normalizePath("..", mustWork = TRUE)
+RESULTS_DIR <- file.path(ROOT_DIR, "results", "C3_peak_differentiation_progressions")
+FIGURES_DIR <- file.path(RESULTS_DIR, "figures")
+TABLES_DIR <- file.path(RESULTS_DIR, "tables")
+OBJECTS_DIR <- file.path(RESULTS_DIR, "objects")
+for (d in c(RESULTS_DIR, FIGURES_DIR, TABLES_DIR, OBJECTS_DIR)) {
+  if (!dir.exists(d)) dir.create(d, recursive = TRUE, showWarnings = FALSE)
+}
+
+state_colors <- c(
+  "CM_WT" = "#2C7FB8",
+  "PSM_WT" = "#4D4D4D",
+  "PSM_Pbx1/2-DKO" = "#B2478C",
+  "PSM_pMsgn1-mut" = "#78A641"
+)
+
+trajectory_colors <- c(
+  "Cardiomyocyte progression" = "#2C7FB8",
+  "Presomitic mesoderm progression" = "#9A5B1F"
+)
+```
+
+## 3. Inputs
+
+```{r inputs}
+metadata_path <- file.path(ROOT_DIR, "ATAC_bigwig_metadata_curated.csv")
+cache_path <- file.path(ROOT_DIR, "results", "qc", "matrix_and_metadata_refiltered_marker_peaks.rds")
+marker_xlsx_path <- file.path(ROOT_DIR, "results", "pct5_marker_peaks", "DEvsAll.peaks.Epiblast2.All.peaks_snn_res.0.5.mod.5.LR.xlsx")
+
+metadata <- readr::read_delim(metadata_path, delim = ";", show_col_types = FALSE)
+cache_obj <- readRDS(cache_path)
+peak_annot <- as_tibble(cache_obj$peak_annot)
+peak_matrix_norm <- cache_obj$peak_matrix_norm
+cache_meta <- as_tibble(cache_obj$meta_use)
+marker_tbl <- readxl::read_xlsx(marker_xlsx_path, sheet = "ContrastVsAll")
+
+cat("Metadata rows:", nrow(metadata), "\n")
+cat("Cached samples:", nrow(cache_meta), "\n")
+cat("Cached peaks:", nrow(peak_annot), "\n")
+```
+
+## 4. Build the Two Progressions
+
+```{r sample-selection}
+parse_cm_day <- function(x) {
+  readr::parse_number(stringr::str_extract(x, "Day\\s*\\d+"))
+}
+
+parse_psm_time_hours <- function(x) {
+  case_when(
+    str_detect(x, "EpiSC") ~ 0,
+    str_detect(x, "6h") ~ 6,
+    str_detect(x, "12h") ~ 12,
+    str_detect(x, "24h") ~ 24,
+    str_detect(x, "36h") ~ 36,
+    str_detect(x, "48h") ~ 48,
+    TRUE ~ NA_real_
+  )
+}
+
+cm_samples <- metadata %>%
+  filter(study_accession == "PRJNA761997") %>%
+  mutate(
+    trajectory = "Cardiomyocyte progression",
+    line_id = "CM_WT",
+    condition = "WT",
+    time_numeric = parse_cm_day(sample_title),
+    time_unit = "day",
+    time_label = paste0("Day ", time_numeric),
+    replicate = readr::parse_number(str_extract(sample_title, "rep\\s*\\d+"))
+  )
+
+psm_samples <- metadata %>%
+  filter(study_accession == "PRJEB41390") %>%
+  mutate(
+    trajectory = "Presomitic mesoderm progression",
+    condition = case_when(
+      str_detect(sample_title, "pMsgn1-mut") ~ "pMsgn1-mut",
+      str_detect(sample_title, "Pbx1/2-DKO") ~ "Pbx1/2-DKO",
+      str_detect(sample_title, "WT") ~ "WT",
+      TRUE ~ "other"
+    ),
+    line_id = case_when(
+      condition == "WT" ~ "PSM_WT",
+      condition == "Pbx1/2-DKO" ~ "PSM_Pbx1/2-DKO",
+      condition == "pMsgn1-mut" ~ "PSM_pMsgn1-mut",
+      TRUE ~ NA_character_
+    ),
+    time_numeric = parse_psm_time_hours(sample_title),
+    time_unit = "hour",
+    time_label = case_when(
+      time_numeric == 0 ~ "EpiSC",
+      !is.na(time_numeric) ~ paste0(time_numeric, " h"),
+      TRUE ~ sample_title
+    ),
+    replicate = 1L
+  ) %>%
+  filter(condition %in% c("WT", "Pbx1/2-DKO", "pMsgn1-mut"))
+
+progression_samples <- bind_rows(cm_samples, psm_samples) %>%
+  mutate(file_name = filename) %>%
+  inner_join(cache_meta %>% transmute(file_name = filename, cache_row = row_number()), by = "file_name") %>%
+  arrange(trajectory, line_id, time_numeric, replicate)
+
+readr::write_csv(progression_samples, file.path(TABLES_DIR, "selected_progression_samples.csv"))
+
+knitr::kable(
+  progression_samples %>%
+    select(study_accession, trajectory, line_id, sample_title, file_name, time_numeric, time_label, replicate),
+  caption = "Samples selected for the two differentiation progressions"
+)
+```
+
+### Design note
+
+The cardiomyocyte trajectory is a clean time course with replicate pairs at each day. The presomitic mesoderm study is treated as an ordered progression with three branches: `WT`, `Pbx1/2-DKO`, and `pMsgn1-mut`, each aligned on the same pseudo-time axis (`EpiSC`, `6 h`, `12 h`, `24 h`, `36 h`, `48 h`).
+
+## 5. Define the Strict C3 Peak Set
+
+```{r c3-peak-set}
+strict_c3_peaks <- peak_annot %>%
+  filter(cluster == "C3") %>%
+  mutate(region = as.character(region))
+
+strict_c3_idx <- match(strict_c3_peaks$peak_id, peak_annot$peak_id)
+strict_c3_idx <- strict_c3_idx[!is.na(strict_c3_idx)]
+
+progression_matrix <- peak_matrix_norm[progression_samples$cache_row, strict_c3_idx, drop = FALSE]
+rownames(progression_matrix) <- progression_samples$file_name
+colnames(progression_matrix) <- strict_c3_peaks$peak_id
+
+strict_c3_peak_map <- strict_c3_peaks %>%
+  transmute(
+    peak_id,
+    region,
+    gene = coalesce(primary_gene, regulatory_reg, closest_TSS),
+    avg_log2FC,
+    p_val_adj
+  )
+
+readr::write_csv(strict_c3_peak_map, file.path(TABLES_DIR, "strict_c3_peak_map.csv"))
+saveRDS(progression_matrix, file.path(OBJECTS_DIR, "progression_c3_matrix.rds"))
+
+cat("Strict C3 peaks available:", nrow(strict_c3_peaks), "\n")
+```
+
+## 6. Global C3 Program Scores Along Progression
+
+```{r global-c3-scores}
+summarise_with_ci <- function(df, value_col) {
+  vals <- df[[value_col]]
+  n <- sum(!is.na(vals))
+  mu <- mean(vals, na.rm = TRUE)
+  s <- if (n > 1) sd(vals, na.rm = TRUE) else NA_real_
+  se <- if (n > 1) s / sqrt(n) else NA_real_
+  tcrit <- if (n > 1) qt(0.975, df = n - 1) else NA_real_
+  tibble(
+    n = n,
+    mean = mu,
+    sd = s,
+    se = se,
+    ci_low = if (n > 1) mu - tcrit * se else NA_real_,
+    ci_high = if (n > 1) mu + tcrit * se else NA_real_
+  )
+}
+
+pairwise_vs_baseline <- function(df, value_col = "C3_mean") {
+  baseline_time <- min(df$time_numeric, na.rm = TRUE)
+  baseline_vals <- df[[value_col]][df$time_numeric == baseline_time]
+  out <- lapply(sort(unique(df$time_numeric)), function(tt) {
+    current_vals <- df[[value_col]][df$time_numeric == tt]
+    pval <- NA_real_
+    estimate <- NA_real_
+    status <- "not_tested"
+    if (tt == baseline_time) {
+      status <- "baseline"
+    } else if (length(baseline_vals) >= 2 && length(current_vals) >= 2) {
+      test <- tryCatch(t.test(current_vals, baseline_vals), error = function(e) NULL)
+      if (!is.null(test)) {
+        pval <- test$p.value
+        estimate <- mean(current_vals, na.rm = TRUE) - mean(baseline_vals, na.rm = TRUE)
+        status <- "tested"
+      }
+    } else {
+      status <- "no_replicate_support"
+    }
+    tibble(
+      baseline_time = baseline_time,
+      time_numeric = tt,
+      delta_vs_baseline = estimate,
+      p_value = pval,
+      status = status
+    )
+  })
+  bind_rows(out)
+}
+
+sample_score_tbl <- progression_samples %>%
+  transmute(
+    study_accession,
+    trajectory,
+    line_id,
+    condition,
+    sample_title,
+    file_name,
+    time_numeric,
+    time_label,
+    replicate,
+    C3_mean = rowMeans(progression_matrix, na.rm = TRUE),
+    C3_median = matrixStats::rowMedians(progression_matrix, na.rm = TRUE)
+  )
+
+group_score_tbl <- sample_score_tbl %>%
+  group_by(study_accession, trajectory, line_id, condition, time_numeric, time_label) %>%
+  group_modify(~{
+    c3_stats <- summarise_with_ci(.x, "C3_mean")
+    med_stats <- summarise_with_ci(.x, "C3_median")
+    tibble(
+      n = c3_stats$n,
+      C3_mean = c3_stats$mean,
+      C3_sd = c3_stats$sd,
+      C3_se = c3_stats$se,
+      C3_ci_low = c3_stats$ci_low,
+      C3_ci_high = c3_stats$ci_high,
+      C3_median = med_stats$mean
+    )
+  }) %>%
+  ungroup()
+
+global_stats_tbl <- sample_score_tbl %>%
+  group_by(trajectory, line_id) %>%
+  group_modify(~pairwise_vs_baseline(.x, value_col = "C3_mean")) %>%
+  ungroup() %>%
+  group_by(trajectory, line_id) %>%
+  mutate(
+    p_adj = p.adjust(p_value, method = "BH"),
+    stat_label = case_when(
+      status == "baseline" ~ "",
+      status != "tested" ~ "",
+      p_adj < 0.001 ~ "***",
+      p_adj < 0.01 ~ "**",
+      p_adj < 0.05 ~ "*",
+      TRUE ~ "ns"
+    )
+  ) %>%
+  ungroup() %>%
+  left_join(group_score_tbl %>% select(trajectory, line_id, time_numeric, C3_mean, C3_ci_high), by = c("trajectory", "line_id", "time_numeric")) %>%
+  mutate(y_position = ifelse(is.na(C3_ci_high), C3_mean, C3_ci_high) + 0.04)
+
+readr::write_csv(sample_score_tbl, file.path(TABLES_DIR, "sample_level_C3_progression_scores.csv"))
+readr::write_csv(group_score_tbl, file.path(TABLES_DIR, "group_level_C3_progression_scores.csv"))
+readr::write_csv(global_stats_tbl, file.path(TABLES_DIR, "global_C3_timepoint_vs_baseline_stats.csv"))
+
+p_global <- ggplot(group_score_tbl, aes(x = time_numeric, y = C3_mean, color = line_id, group = line_id)) +
+  geom_ribbon(
+    data = group_score_tbl %>% filter(n > 1),
+    aes(ymin = C3_ci_low, ymax = C3_ci_high, fill = line_id),
+    alpha = 0.16,
+    color = NA
+  ) +
+  geom_line(linewidth = 1.15) +
+  geom_point(size = 2.4) +
+  geom_text(
+    data = global_stats_tbl %>% filter(stat_label != ""),
+    aes(x = time_numeric, y = y_position, label = stat_label, color = line_id),
+    show.legend = FALSE,
+    size = 3.8
+  ) +
+  facet_wrap(~trajectory, scales = "free_x", ncol = 2) +
+  scale_color_manual(values = state_colors) +
+  scale_fill_manual(values = state_colors) +
+  scale_x_continuous(breaks = scales::pretty_breaks()) +
+  labs(
+    title = "Global C3 accessibility along differentiation progressions",
+    subtitle = "Mean accessibility across all strict C3 peaks; ribbons show 95% CI where replicates exist; labels are baseline-vs-timepoint tests",
+    x = "Progression time",
+    y = "Mean normalized accessibility across C3 peaks",
+    color = "Progression line",
+    fill = "Progression line"
+  ) +
+  theme_classic(base_size = 13) +
+  theme(
+    strip.text = element_text(face = "bold", size = 12),
+    legend.position = "bottom"
+  )
+
+fig_global_png <- file.path(FIGURES_DIR, "C3_global_progression_lineplot.png")
+fig_global_svg <- file.path(FIGURES_DIR, "C3_global_progression_lineplot.svg")
+ggsave(fig_global_png, p_global, width = 10.5, height = 4.8, dpi = 400)
+ggsave(fig_global_svg, p_global, width = 10.5, height = 4.8)
+
+knitr::include_graphics(fig_global_png)
+```
+
+### Interpretation
+
+This panel is the cleanest first readout of whether the **C3 program as a whole** rises or falls along each trajectory. It answers the global question before we go peak by peak.
+
+## 7. Peak-by-Peak Dynamics and Candidate Loci
+
+```{r candidate-loci}
+priority_genes <- c("Nfatc1", "Notch1", "Aplnr", "Mesp1", "Mixl1", "Kdr", "Etv2", "Tal1", "Gata2", "Hey1", "Eomes")
+
+selected_locus_peaks <- strict_c3_peak_map %>%
+  filter(gene %in% priority_genes) %>%
+  group_by(gene) %>%
+  slice_max(order_by = avg_log2FC, n = 1, with_ties = FALSE) %>%
+  ungroup()
+
+missing_priority_genes <- tibble(gene = setdiff(priority_genes, selected_locus_peaks$gene))
+readr::write_csv(selected_locus_peaks, file.path(TABLES_DIR, "selected_C3_locus_peaks_for_progression_plots.csv"))
+readr::write_csv(missing_priority_genes, file.path(TABLES_DIR, "priority_genes_absent_from_strict_C3_peakset.csv"))
+
+peak_long_tbl <- as_tibble(progression_matrix, rownames = "file_name") %>%
+  pivot_longer(-file_name, names_to = "peak_id", values_to = "accessibility") %>%
+  left_join(progression_samples %>% select(file_name, study_accession, trajectory, line_id, condition, sample_title, time_numeric, time_label, replicate), by = "file_name") %>%
+  left_join(strict_c3_peak_map, by = "peak_id")
+
+selected_locus_tbl <- peak_long_tbl %>%
+  semi_join(selected_locus_peaks, by = "peak_id")
+
+selected_locus_summary <- selected_locus_tbl %>%
+  group_by(trajectory, line_id, condition, gene, peak_id, region, time_numeric, time_label) %>%
+  group_modify(~{
+    stats <- summarise_with_ci(.x, "accessibility")
+    tibble(
+      n = stats$n,
+      mean_accessibility = stats$mean,
+      sd_accessibility = stats$sd,
+      se_accessibility = stats$se,
+      ci_low = stats$ci_low,
+      ci_high = stats$ci_high
+    )
+  }) %>%
+  ungroup()
+
+selected_locus_stats <- selected_locus_tbl %>%
+  group_by(trajectory, line_id, gene, peak_id) %>%
+  group_modify(~pairwise_vs_baseline(.x, value_col = "accessibility")) %>%
+  ungroup() %>%
+  group_by(trajectory, line_id, gene, peak_id) %>%
+  mutate(
+    p_adj = p.adjust(p_value, method = "BH"),
+    stat_label = case_when(
+      status == "baseline" ~ "",
+      status != "tested" ~ "",
+      p_adj < 0.001 ~ "***",
+      p_adj < 0.01 ~ "**",
+      p_adj < 0.05 ~ "*",
+      TRUE ~ "ns"
+    )
+  ) %>%
+  ungroup() %>%
+  left_join(selected_locus_summary %>% select(trajectory, line_id, gene, peak_id, time_numeric, mean_accessibility, ci_high), by = c("trajectory", "line_id", "gene", "peak_id", "time_numeric")) %>%
+  mutate(y_position = ifelse(is.na(ci_high), mean_accessibility, ci_high) + 0.05)
+
+readr::write_csv(selected_locus_tbl, file.path(TABLES_DIR, "selected_locus_peak_timecourses_sample_level.csv"))
+readr::write_csv(selected_locus_summary, file.path(TABLES_DIR, "selected_locus_peak_timecourses_group_level.csv"))
+readr::write_csv(selected_locus_stats, file.path(TABLES_DIR, "selected_locus_peak_timepoint_vs_baseline_stats.csv"))
+
+p_loci <- ggplot(selected_locus_summary, aes(x = time_numeric, y = mean_accessibility, color = line_id, group = line_id)) +
+  geom_ribbon(
+    data = selected_locus_summary %>% filter(n > 1),
+    aes(ymin = ci_low, ymax = ci_high, fill = line_id),
+    alpha = 0.14,
+    color = NA
+  ) +
+  geom_line(linewidth = 1.0) +
+  geom_point(size = 1.8) +
+  geom_text(
+    data = selected_locus_stats %>% filter(stat_label != ""),
+    aes(x = time_numeric, y = y_position, label = stat_label, color = line_id),
+    inherit.aes = FALSE,
+    show.legend = FALSE,
+    size = 2.9
+  ) +
+  facet_grid(gene ~ trajectory, scales = "free_y") +
+  scale_color_manual(values = state_colors) +
+  scale_fill_manual(values = state_colors) +
+  labs(
+    title = "Representative C3-linked loci across the two progressions",
+    subtitle = "One representative strict C3 peak per gene; 95% CI and baseline-vs-timepoint labels are shown where replicate support exists",
+    x = "Progression time",
+    y = "Normalized accessibility",
+    color = "Progression line",
+    fill = "Progression line"
+  ) +
+  theme_classic(base_size = 12) +
+  theme(
+    strip.text = element_text(face = "bold", size = 11),
+    legend.position = "bottom"
+  )
+
+fig_loci_png <- file.path(FIGURES_DIR, "C3_selected_loci_progression_lineplots.png")
+fig_loci_svg <- file.path(FIGURES_DIR, "C3_selected_loci_progression_lineplots.svg")
+ggsave(fig_loci_png, p_loci, width = 10.5, height = 12.5, dpi = 400)
+ggsave(fig_loci_svg, p_loci, width = 10.5, height = 12.5)
+
+knitr::include_graphics(fig_loci_png)
+```
+
+### Interpretation
+
+This panel makes the progression readable at the **individual C3-linked locus** level. It is the most useful section for choosing loci for later browser-style figures.
+
+## 8. All C3 Peaks as Ordered Heatmaps
+
+```{r all-c3-heatmaps}
+peak_group_mean_tbl <- peak_long_tbl %>%
+  group_by(trajectory, line_id, time_numeric, time_label, peak_id, gene, region) %>%
+  summarise(mean_accessibility = mean(accessibility, na.rm = TRUE), .groups = "drop")
+
+heatmap_input <- peak_group_mean_tbl %>%
+  mutate(column_id = paste(line_id, time_label, sep = " | "))
+
+make_heatmap_matrix <- function(df, trajectory_name) {
+  sub <- df %>% filter(trajectory == trajectory_name)
+  column_order <- sub %>% distinct(line_id, time_numeric, time_label, column_id) %>% arrange(line_id, time_numeric) %>% pull(column_id)
+  row_order_tbl <- sub %>%
+    group_by(peak_id, gene, region) %>%
+    summarise(var_signal = var(mean_accessibility, na.rm = TRUE), .groups = "drop") %>%
+    arrange(desc(var_signal), gene)
+  mat <- sub %>%
+    select(peak_id, column_id, mean_accessibility) %>%
+    pivot_wider(names_from = column_id, values_from = mean_accessibility) %>%
+    as.data.frame()
+  rownames(mat) <- mat$peak_id
+  mat$peak_id <- NULL
+  mat <- as.matrix(mat[, column_order, drop = FALSE])
+  mat <- mat[row_order_tbl$peak_id, , drop = FALSE]
+  row_lab <- row_order_tbl %>% mutate(row_label = ifelse(is.na(gene) | gene == "", peak_id, paste0(gene, " | ", peak_id))) %>% pull(row_label)
+  rownames(mat) <- row_lab
+  zmat <- t(scale(t(mat)))
+  zmat[!is.finite(zmat)] <- 0
+  zmat
+}
+
+cm_heat <- make_heatmap_matrix(heatmap_input, "Cardiomyocyte progression")
+psm_heat <- make_heatmap_matrix(heatmap_input, "Presomitic mesoderm progression")
+
+readr::write_csv(as_tibble(cm_heat, rownames = "peak_label"), file.path(TABLES_DIR, "C3_heatmap_matrix_cardiomyocyte.csv"))
+readr::write_csv(as_tibble(psm_heat, rownames = "peak_label"), file.path(TABLES_DIR, "C3_heatmap_matrix_presomitic_mesoderm.csv"))
+
+col_fun <- circlize::colorRamp2(c(-2, 0, 2), c("#2B6CB0", "white", "#B83232"))
+
+ht_cm <- ComplexHeatmap::Heatmap(
+  cm_heat,
+  name = "z",
+  col = col_fun,
+  cluster_rows = TRUE,
+  cluster_columns = FALSE,
+  show_row_names = FALSE,
+  row_title = "All strict C3 peaks",
+  column_title = "Cardiomyocyte progression",
+  column_names_rot = 45,
+  heatmap_legend_param = list(title = "Peak z-score")
+)
+
+ht_psm <- ComplexHeatmap::Heatmap(
+  psm_heat,
+  name = "z",
+  col = col_fun,
+  cluster_rows = TRUE,
+  cluster_columns = FALSE,
+  show_row_names = FALSE,
+  row_title = "All strict C3 peaks",
+  column_title = "Presomitic mesoderm progression",
+  column_names_rot = 45,
+  heatmap_legend_param = list(title = "Peak z-score")
+)
+
+fig_heat_png <- file.path(FIGURES_DIR, "C3_progression_heatmaps.png")
+fig_heat_svg <- file.path(FIGURES_DIR, "C3_progression_heatmaps.svg")
+png(fig_heat_png, width = 3200, height = 2200, res = 300)
+ComplexHeatmap::draw(ht_cm + ht_psm, merge_legends = TRUE)
+dev.off()
+svglite::svglite(fig_heat_svg, width = 13, height = 8.5)
+ComplexHeatmap::draw(ht_cm + ht_psm, merge_legends = TRUE)
+dev.off()
+
+knitr::include_graphics(fig_heat_png)
+```
+
+### Interpretation
+
+These heatmaps show **all strict C3 peaks**, not just hand-picked loci. They are useful for spotting coordinated opening, delayed opening, transient accessibility, or mutant-specific divergence.
+
+## 9. All Strict C3 Peaks as Faceted Trajectory Plots
+
+```{r all-peak-pages}
+all_peak_summary <- peak_long_tbl %>%
+  group_by(trajectory, line_id, condition, peak_id, gene, region, time_numeric, time_label) %>%
+  group_modify(~{
+    stats <- summarise_with_ci(.x, "accessibility")
+    tibble(
+      n = stats$n,
+      mean_accessibility = stats$mean,
+      sd_accessibility = stats$sd,
+      se_accessibility = stats$se,
+      ci_low = stats$ci_low,
+      ci_high = stats$ci_high
+    )
+  }) %>%
+  ungroup() %>%
+  mutate(
+    peak_label = ifelse(is.na(gene) | gene == "", peak_id, paste0(gene, " | ", peak_id))
+  )
+
+all_peak_stats_tbl <- peak_long_tbl %>%
+  group_by(trajectory, line_id, peak_id, gene, region) %>%
+  group_modify(~pairwise_vs_baseline(.x, value_col = "accessibility")) %>%
+  ungroup() %>%
+  group_by(trajectory, line_id, peak_id) %>%
+  mutate(
+    p_adj = p.adjust(p_value, method = "BH"),
+    stat_label = case_when(
+      status == "baseline" ~ "",
+      status != "tested" ~ "",
+      p_adj < 0.001 ~ "***",
+      p_adj < 0.01 ~ "**",
+      p_adj < 0.05 ~ "*",
+      TRUE ~ "ns"
+    )
+  ) %>%
+  ungroup()
+
+readr::write_csv(all_peak_summary, file.path(TABLES_DIR, "all_C3_peak_timecourses_group_level.csv"))
+readr::write_csv(all_peak_stats_tbl, file.path(TABLES_DIR, "all_C3_peak_timepoint_vs_baseline_stats.csv"))
+
+make_peak_pages <- function(traj_name, n_per_page = 16) {
+  peak_order <- all_peak_summary %>%
+    filter(trajectory == traj_name) %>%
+    group_by(peak_id, peak_label) %>%
+    summarise(amplitude = max(mean_accessibility, na.rm = TRUE) - min(mean_accessibility, na.rm = TRUE), .groups = "drop") %>%
+    arrange(desc(amplitude), peak_label)
+
+  peak_chunks <- split(peak_order, ceiling(seq_len(nrow(peak_order)) / n_per_page))
+  png_paths <- character(length(peak_chunks))
+
+  for (i in seq_along(peak_chunks)) {
+    keep <- peak_chunks[[i]]
+    plot_df <- all_peak_summary %>% filter(trajectory == traj_name, peak_id %in% keep$peak_id) %>%
+      mutate(peak_label = factor(peak_label, levels = keep$peak_label))
+    stat_df <- all_peak_stats_tbl %>%
+      filter(trajectory == traj_name, peak_id %in% keep$peak_id, stat_label != "") %>%
+      left_join(
+        plot_df %>% group_by(peak_id, time_numeric) %>% summarise(y_position = max(coalesce(ci_high, mean_accessibility), na.rm = TRUE) + 0.05, .groups = "drop"),
+        by = c("peak_id", "time_numeric")
+      ) %>%
+      left_join(keep %>% select(peak_id, peak_label), by = "peak_id") %>%
+      mutate(peak_label = factor(peak_label, levels = keep$peak_label))
+
+    p <- ggplot(plot_df, aes(x = time_numeric, y = mean_accessibility, color = line_id, group = line_id)) +
+      geom_ribbon(
+        data = plot_df %>% filter(n > 1),
+        aes(ymin = ci_low, ymax = ci_high, fill = line_id),
+        alpha = 0.14,
+        color = NA
+      ) +
+      geom_line(linewidth = 0.8) +
+      geom_point(size = 1.2) +
+      geom_text(
+        data = stat_df,
+        aes(x = time_numeric, y = y_position, label = stat_label, color = line_id),
+        inherit.aes = FALSE,
+        show.legend = FALSE,
+        size = 2.3
+      ) +
+      facet_wrap(~peak_label, scales = "free_y", ncol = 4) +
+      scale_color_manual(values = state_colors) +
+      scale_fill_manual(values = state_colors) +
+      labs(
+        title = paste0(traj_name, ": all strict C3 peaks"),
+        subtitle = paste0("Page ", i, " of ", length(peak_chunks), "; 95% CI and statistics shown only where replicate support exists"),
+        x = "Progression time",
+        y = "Normalized accessibility"
+      ) +
+      theme_classic(base_size = 10) +
+      theme(legend.position = "bottom", strip.text = element_text(size = 8, face = "bold"))
+
+    png_path <- file.path(FIGURES_DIR, paste0(gsub("[^A-Za-z0-9]+", "_", traj_name), "_all_C3_peaks_page_", sprintf("%02d", i), ".png"))
+    svg_path <- sub("\\.png$", ".svg", png_path)
+    ggsave(png_path, p, width = 11, height = 8.5, dpi = 350)
+    ggsave(svg_path, p, width = 11, height = 8.5)
+    png_paths[i] <- png_path
+  }
+  png_paths
+}
+
+cm_page_pngs <- make_peak_pages("Cardiomyocyte progression", n_per_page = 16)
+psm_page_pngs <- make_peak_pages("Presomitic mesoderm progression", n_per_page = 16)
+
+knitr::include_graphics(c(cm_page_pngs, psm_page_pngs))
+```
+
+## 10. Dynamic Peak Ranking Tables
+
+```{r dynamic-peak-ranking}
+peak_dynamics_tbl <- peak_group_mean_tbl %>%
+  group_by(trajectory, line_id, peak_id, gene, region) %>%
+  summarise(
+    start_time = min(time_numeric, na.rm = TRUE),
+    end_time = max(time_numeric, na.rm = TRUE),
+    start_signal = mean_accessibility[which.min(time_numeric)],
+    end_signal = mean_accessibility[which.max(time_numeric)],
+    max_signal = max(mean_accessibility, na.rm = TRUE),
+    min_signal = min(mean_accessibility, na.rm = TRUE),
+    delta_end_vs_start = end_signal - start_signal,
+    amplitude = max_signal - min_signal,
+    .groups = "drop"
+  ) %>%
+  arrange(trajectory, line_id, desc(delta_end_vs_start), desc(amplitude))
+
+readr::write_csv(peak_dynamics_tbl, file.path(TABLES_DIR, "C3_peak_dynamics_by_progression_line.csv"))
+
+knitr::kable(
+  peak_dynamics_tbl %>% group_by(trajectory, line_id) %>% slice_max(order_by = delta_end_vs_start, n = 10, with_ties = FALSE) %>% ungroup(),
+  caption = "Top peaks that increase along each progression line"
+)
+```
+
+## 11. Key Findings
+
+```{r key-findings}
+summary_findings_tbl <- group_score_tbl %>%
+  group_by(trajectory, line_id) %>%
+  summarise(
+    start_score = C3_mean[which.min(time_numeric)],
+    end_score = C3_mean[which.max(time_numeric)],
+    delta_end_vs_start = end_score - start_score,
+    max_score = max(C3_mean, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  arrange(trajectory, desc(delta_end_vs_start))
+
+readr::write_csv(summary_findings_tbl, file.path(TABLES_DIR, "C3_global_progression_summary.csv"))
+knitr::kable(summary_findings_tbl, caption = "Global C3 program change from start to end of each progression line")
+```
+
+### Focused interpretation
+
+This notebook is meant to answer a narrower first question well.
+
+- If the **global C3 score** rises in a trajectory, that suggests that the C3 program is being engaged as the cells differentiate along that path.
+- If only **specific loci** rise while the global score stays flat, that suggests a more selective regulatory activation.
+- If mutant lines diverge from `WT` in the presomitic trajectory, that gives a direct handle on which C3 peaks depend on that developmental logic.
+- The cardiomyocyte trajectory then tells us whether these same C3 peaks behave like a broader mesoderm/cardiac program, or whether they remain more specific to an endothelial/endocardial-like branch.
+- Formal inferential statistics are only valid where replicate support exists. In this notebook that mainly means the cardiomyocyte time course. The presomitic branches are still highly informative visually, but they are mostly descriptive because they do not provide replicate pairs at each branch-timepoint.
+
+## 12. Exported Files and Session Info
+
+```{r exported-files}
+cat('Figures:\n')
+for (f in sort(list.files(FIGURES_DIR, full.names = TRUE))) cat('-', f, '\n')
+cat('\nTables:\n')
+for (f in sort(list.files(TABLES_DIR, full.names = TRUE))) cat('-', f, '\n')
+cat('\nObjects:\n')
+for (f in sort(list.files(OBJECTS_DIR, full.names = TRUE))) cat('-', f, '\n')
+```
+
+```{r session-info}
+sessionInfo()
+```

@@ -1,0 +1,32 @@
+# data never goes in git: it lives under EPIPRIME_ROOT (see docs/DATA.md)
+*.rds
+*.RDS
+*.RData
+*.h5
+*.h5ad
+*.bw
+*.bigwig
+*.bam
+*.tsv.gz
+*.tbi
+*.xlsx
+*.tif
+*.mp4
+*.avi
+data/
+results/
+figures/
+work/
+yang/
+# R / Python / OS
+.Rhistory
+.RData
+.Rproj.user/
+renv/library/
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+*_files/
+*.nb.html
+.DS_Store
+Thumbs.db

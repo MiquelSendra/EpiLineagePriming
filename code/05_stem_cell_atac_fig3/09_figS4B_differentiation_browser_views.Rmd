@@ -1,0 +1,753 @@
+---
+title: "C3 Lineage Peak Browser Montages"
+subtitle: "Peak-region browser panels for EC-related and mesoderm-related C3 marker peaks using the same renderer style as the selected-study montage notebook"
+output:
+  html_notebook:
+    toc: true
+    toc_depth: 3
+editor_options:
+  chunk_output_type: inline
+---
+
+This notebook renders browser-style covplots for the exact C3 marker peak regions used in the trajectory notebook.
+
+Key choices:
+
+1. The peak universe is limited to the EC-related and mesoderm-related `C3` marker peak regions defined in the trajectory analysis.
+2. Signal is quantified directly from the bigWigs and normalized with the same direct marker-peak size-factor approach used in the selected-study browser notebook.
+3. Rendering uses the same `Gviz` polygon browser style as `C3_marker_browser_montage_selected_studies.Rmd`.
+4. Regions are shown as genomic intervals, not as gene expression summaries.
+5. A real gene model is shown above the tracks in each panel.
+
+## 1. Setup
+
+```{r setup, message=FALSE, warning=FALSE}
+if (!requireNamespace("renv", quietly = TRUE)) install.packages("renv")
+renv::activate()
+
+cran_pkgs <- c("tidyverse", "patchwork", "glue", "scales", "png", "svglite", "xml2")
+bioc_pkgs <- c(
+  "GenomicRanges", "IRanges", "rtracklayer", "Signac", "Gviz",
+  "TxDb.Mmusculus.UCSC.mm10.knownGene", "org.Mm.eg.db"
+)
+
+for (pkg in cran_pkgs) {
+  if (!requireNamespace(pkg, quietly = TRUE)) install.packages(pkg)
+}
+if (!requireNamespace("BiocManager", quietly = TRUE)) install.packages("BiocManager")
+for (pkg in bioc_pkgs) {
+  if (!requireNamespace(pkg, quietly = TRUE)) BiocManager::install(pkg, ask = FALSE, update = FALSE)
+}
+
+suppressMessages({
+  library(tidyverse)
+  library(patchwork)
+  library(glue)
+  library(scales)
+  library(png)
+  library(svglite)
+  library(xml2)
+  library(grid)
+  library(GenomicRanges)
+  library(IRanges)
+  library(rtracklayer)
+  library(Signac)
+  library(Gviz)
+  library(TxDb.Mmusculus.UCSC.mm10.knownGene)
+  library(org.Mm.eg.db)
+})
+
+options(ucscChromosomeNames = FALSE)
+set.seed(42)
+```
+
+## 2. Configuration
+
+```{r config}
+PROJECT_ROOT <- if (basename(getwd()) == "R_code") normalizePath("..") else getwd()
+DATA_DIR <- file.path(PROJECT_ROOT, "data")
+RESULTS_DIR <- file.path(PROJECT_ROOT, "results")
+TRAJ_DIR <- file.path(RESULTS_DIR, "C3_lineage_trajectory_main_figure")
+TABLES_DIR <- file.path(TRAJ_DIR, "tables")
+MARKER_FILE <- file.path(RESULTS_DIR, "Epiblast_clusters_marker_peaks_annotated_reg_log2FC0.5.tsv")
+
+OUT_ROOT <- file.path(RESULTS_DIR, "C3_lineage_peak_browser_montages")
+OUT_TABLES <- file.path(OUT_ROOT, "tables")
+OUT_LOCI <- file.path(OUT_ROOT, "locus_panels")
+OUT_FIGS <- file.path(OUT_ROOT, "figures")
+OUT_OBJECTS <- file.path(OUT_ROOT, "objects")
+for (d in c(OUT_ROOT, OUT_TABLES, OUT_LOCI, OUT_FIGS, OUT_OBJECTS)) {
+  if (!dir.exists(d)) dir.create(d, recursive = TRUE)
+}
+
+txdb <- TxDb.Mmusculus.UCSC.mm10.knownGene
+
+cluster_colors <- c("C1" = "#3F84AA", "C2" = "#DABE99", "C3" = "#65A83E", "C4" = "#F397C0")
+trajectory_track_colors <- c(
+  "E6.5 Epiblast_C3" = unname(cluster_colors["C3"]),
+  "CM Day 0" = "#FBC2BC",
+  "CM Day 3" = "#F9938B",
+  "CM Day 6" = "#f9766e",
+  "Endothelial ES" = "#B8EEF0",
+  "Endothelial HE1" = "#57D7DB",
+  "Endothelial HE2" = "#00bfc4",
+  "Endoderm EpiSC" = "#CFE8A9",
+  "Endoderm Definitive Endoderm" = "#7CAE00",
+  "PSM WT EpiSC" = "#F7D9B5",
+  "PSM WT 24 h" = "#FDBB84",
+  "PSM WT 48 h" = "#EF6548"
+)
+
+peak_highlight_fill <- "#F4D03F35"
+region_min_flank_bp <- 3000
+region_flank_factor <- 5
+fixed_window_bp <- 80000
+bin_size_bp <- 25
+smoothing_window_bp <- 1000
+panel_png_width_px <- 1080
+panel_svg_width_in <- 6.3
+montage_ncol <- 2
+montage_page_size <- 4
+```
+
+## 3. Helper Functions
+
+```{r helpers}
+sanitize_numeric_matrix <- function(mat) {
+  mat <- as.matrix(mat)
+  storage.mode(mat) <- "double"
+  mat[!is.finite(mat)] <- NA_real_
+  mat
+}
+
+compute_size_factors <- function(mat) {
+  mat <- sanitize_numeric_matrix(mat)
+  sample_medians <- apply(mat, 1, function(x) median(x[is.finite(x)], na.rm = TRUE))
+  pos <- sample_medians[is.finite(sample_medians) & sample_medians > 0]
+  gm <- median(pos, na.rm = TRUE)
+  if (!is.finite(gm) || gm <= 0) gm <- 1
+  sf <- sample_medians / gm
+  sf[!is.finite(sf) | sf <= 0] <- 1
+  names(sf) <- rownames(mat)
+  sf
+}
+
+bw_mean_over_ranges <- function(bw_path, gr) {
+  cov <- rtracklayer::import(bw_path, format = "BigWig", which = gr, as = "RleList")
+  vals <- rep(NA_real_, length(gr))
+  gr_chr <- as.character(seqnames(gr))
+  cov_chr <- names(cov)
+
+  mapped <- dplyr::case_when(
+    gr_chr %in% cov_chr ~ gr_chr,
+    paste0("chr", gr_chr) %in% cov_chr ~ paste0("chr", gr_chr),
+    sub("^chr", "", gr_chr) %in% cov_chr ~ sub("^chr", "", gr_chr),
+    TRUE ~ NA_character_
+  )
+
+  valid_idx <- which(!is.na(mapped))
+  if (length(valid_idx) > 0) {
+    by_chr <- split(valid_idx, mapped[valid_idx])
+    for (chr in names(by_chr)) {
+      idx <- by_chr[[chr]]
+      v <- Views(cov[[chr]], start = start(gr[idx]), end = end(gr[idx]))
+      vals[idx] <- viewMeans(v, na.rm = TRUE)
+    }
+  }
+
+  vals[is.na(vals)] <- 0
+  vals
+}
+
+extract_region_signal <- function(bw_path, seq_chr, start_bp, end_bp) {
+  gr <- GRanges(seqnames = seq_chr, ranges = IRanges(start = start_bp, end = end_bp))
+  cov <- rtracklayer::import(bw_path, format = "BigWig", which = gr, as = "RleList")
+  cov_chr <- names(cov)
+  mapped_chr <- dplyr::case_when(
+    seq_chr %in% cov_chr ~ seq_chr,
+    paste0("chr", seq_chr) %in% cov_chr ~ paste0("chr", seq_chr),
+    sub("^chr", "", seq_chr) %in% cov_chr ~ sub("^chr", "", seq_chr),
+    TRUE ~ NA_character_
+  )
+  if (is.na(mapped_chr)) return(rep(NA_real_, end_bp - start_bp + 1))
+  as.numeric(cov[[mapped_chr]][start_bp:end_bp])
+}
+
+bin_signal <- function(signal_vec, chr, from_bp, bin_size = 25) {
+  idx <- seq_along(signal_vec)
+  bins <- split(idx, ceiling(idx / bin_size))
+  tibble(
+    seqnames = chr,
+    start = from_bp + vapply(bins, min, integer(1)) - 1L,
+    end = from_bp + vapply(bins, max, integer(1)) - 1L,
+    signal = vapply(bins, function(ii) mean(signal_vec[ii], na.rm = TRUE), numeric(1))
+  )
+}
+
+smooth_signal <- function(signal_vec, window_bp = 1000) {
+  if (is.null(window_bp) || !is.finite(window_bp) || window_bp <= 1) return(signal_vec)
+  k <- as.integer(round(window_bp))
+  if (k %% 2 == 0) k <- k + 1L
+  k <- min(k, length(signal_vec))
+  if (k <= 1) return(signal_vec)
+  kernel <- rep(1 / k, k)
+  smoothed <- as.numeric(stats::filter(signal_vec, kernel, sides = 2))
+  if (all(is.na(smoothed))) return(signal_vec)
+  valid <- which(!is.na(smoothed))
+  if (length(valid) > 0) {
+    first_valid <- valid[1]
+    last_valid <- valid[length(valid)]
+    if (first_valid > 1) smoothed[seq_len(first_valid - 1)] <- smoothed[first_valid]
+    if (last_valid < length(smoothed)) smoothed[seq.int(last_valid + 1, length(smoothed))] <- smoothed[last_valid]
+  }
+  smoothed[is.na(smoothed)] <- signal_vec[is.na(smoothed)]
+  smoothed
+}
+
+make_image_plot <- function(img_path) {
+  patchwork::wrap_elements(full = grid::rasterGrob(png::readPNG(img_path), interpolate = TRUE))
+}
+
+simplify_track_label <- function(x) {
+  dplyr::case_when(
+    x == "E6.5 Epiblast_C3" ~ "C3",
+    TRUE ~ x
+  )
+}
+
+fix_svg_for_illustrator <- function(svg_path) {
+  doc <- xml2::read_xml(svg_path)
+  root <- xml2::xml_root(doc)
+
+  style_to_attrs <- function(node) {
+    style_attr <- xml2::xml_attr(node, "style")
+    if (is.na(style_attr) || !nzchar(style_attr)) return(invisible(NULL))
+    pieces <- strsplit(style_attr, ";", fixed = TRUE)[[1]]
+    pieces <- trimws(pieces)
+    pieces <- pieces[nzchar(pieces)]
+    if (length(pieces) == 0) return(invisible(NULL))
+    kv <- strsplit(pieces, ":", fixed = TRUE)
+    for (pair in kv) {
+      if (length(pair) < 2) next
+      key <- trimws(pair[[1]])
+      val <- trimws(paste(pair[-1], collapse = ":"))
+      if (!nzchar(key) || !nzchar(val)) next
+      xml2::xml_set_attr(node, key, val)
+    }
+    xml2::xml_set_attr(node, "style", NULL)
+    invisible(NULL)
+  }
+
+  xml2::xml_find_all(root, ".//*[local-name()='style']") %>% xml2::xml_remove()
+  drawable_nodes <- xml2::xml_find_all(root, ".//*[local-name()='line' or local-name()='polyline' or local-name()='polygon' or local-name()='path' or local-name()='rect' or local-name()='circle']")
+  for (node in drawable_nodes) {
+    style_to_attrs(node)
+    if (is.na(xml2::xml_attr(node, "stroke-linecap"))) xml2::xml_set_attr(node, "stroke-linecap", "round")
+    if (is.na(xml2::xml_attr(node, "stroke-linejoin"))) xml2::xml_set_attr(node, "stroke-linejoin", "round")
+    if (is.na(xml2::xml_attr(node, "stroke-miterlimit"))) xml2::xml_set_attr(node, "stroke-miterlimit", "10.00")
+  }
+  text_nodes <- xml2::xml_find_all(root, ".//*[local-name()='text']")
+  for (node in text_nodes) {
+    style_to_attrs(node)
+    if (is.na(xml2::xml_attr(node, "xml:space"))) xml2::xml_set_attr(node, "xml:space", "preserve")
+  }
+  writeLines(as.character(root), con = svg_path)
+  invisible(svg_path)
+}
+
+render_locus_gviz <- function(
+  peak_rows,
+  track_specs,
+  scaling_mode = c("absolute_normalized", "autoscaled"),
+  out_png = NULL,
+  out_svg = NULL,
+  compact = FALSE,
+  fixed_window_bp = NULL,
+  bin_size_local_bp = bin_size_bp,
+  smoothing_window_bp = NULL,
+  png_width_px = 1800,
+  svg_width_in = 12,
+  panel_label = NULL
+) {
+  scaling_mode <- match.arg(scaling_mode)
+
+  peak_rows <- as_tibble(peak_rows)
+  peak_gr <- Signac::StringToGRanges(peak_rows$region, sep = c("-", "-"))
+  chr <- as.character(seqnames(peak_gr))[1]
+  pk_start <- min(start(peak_gr))
+  pk_end <- max(end(peak_gr))
+  pk_width <- pk_end - pk_start + 1
+  if (is.null(fixed_window_bp)) {
+    flank <- max(region_min_flank_bp, region_flank_factor * pk_width)
+    from_bp <- max(1, pk_start - flank)
+    to_bp <- pk_end + flank
+  } else {
+    half_window <- ceiling(fixed_window_bp / 2)
+    peak_mid <- floor((pk_start + pk_end) / 2)
+    from_bp <- max(1, peak_mid - half_window)
+    to_bp <- peak_mid + half_window
+  }
+
+  if (is.null(panel_label)) {
+    gene_label <- unique(peak_rows$region_label[!is.na(peak_rows$region_label) & nzchar(peak_rows$region_label)])
+    if (length(gene_label) == 0) gene_label <- unique(peak_rows$region)[1]
+    panel_label <- gene_label[1]
+  }
+
+  sig_list <- list()
+  for (i in seq_len(nrow(track_specs))) {
+    bw_vecs <- lapply(seq_along(track_specs$bw_paths[[i]]), function(j) {
+      sf <- track_specs$size_factor[[i]][j]
+      raw <- extract_region_signal(track_specs$bw_paths[[i]][j], chr, from_bp, to_bp)
+      raw / sf
+    })
+    sig_mat <- do.call(rbind, bw_vecs)
+    sig <- colMeans(sig_mat, na.rm = TRUE)
+    sig_list[[track_specs$track_name[i]]] <- sig
+  }
+
+  display_sig_list <- lapply(sig_list, function(x) smooth_signal(x, window_bp = smoothing_window_bp))
+
+  if (scaling_mode == "autoscaled") {
+    display_sig_list <- lapply(display_sig_list, function(x) {
+      qv <- max(x, na.rm = TRUE)
+      if (!is.finite(qv) || qv <= 0) qv <- 1
+      x / qv
+    })
+    ylim_top <- 1.05
+  } else {
+    non_epi_names <- setdiff(names(sig_list), "E6.5 Epiblast_C3")
+    ref_vals <- unlist(display_sig_list[non_epi_names], use.names = FALSE)
+    if (length(ref_vals) == 0) ref_vals <- unlist(display_sig_list, use.names = FALSE)
+    ylim_top <- quantile(ref_vals, probs = 0.995, na.rm = TRUE)
+    if (!is.finite(ylim_top) || ylim_top <= 0) ylim_top <- max(ref_vals, na.rm = TRUE)
+    if (!is.finite(ylim_top) || ylim_top <= 0) ylim_top <- 1
+  }
+
+  gene_track <- GeneRegionTrack(
+    txdb,
+    chromosome = chr,
+    start = from_bp,
+    end = to_bp,
+    collapseTranscripts = "meta",
+    background.title = "white",
+    name = ""
+  )
+
+  peak_track <- AnnotationTrack(
+    start = start(peak_gr),
+    end = end(peak_gr),
+    chromosome = chr,
+    genome = "mm10",
+    name = "",
+    fill = "#D95F02",
+    col = "#D95F02"
+  )
+
+  displayPars(gene_track) <- list(
+    background.title = "white",
+    background.panel = "white",
+    col.title = "black",
+    col.axis = "black",
+    cex.title = 0.7,
+    fontsize = 10,
+    fill = "#111111",
+    col = "#111111",
+    col.line = "#111111",
+    just.group = "above",
+    showId = FALSE,
+    fontcolor.group = "#111111",
+    lwd = 0.7,
+    shape = "box",
+    stacking = "dense"
+  )
+  displayPars(peak_track) <- list(background.title = "white", background.panel = "white", cex.title = 0.7)
+
+  data_tracks <- list()
+  for (k in seq_along(sig_list)) {
+    nm <- names(sig_list)[k]
+    this_color <- track_specs$track_color[match(nm, track_specs$track_name)]
+    if (length(this_color) == 0 || is.na(this_color)) this_color <- "#4D4D4D"
+    display_signal <- display_sig_list[[nm]]
+    binned <- bin_signal(display_signal, chr, from_bp, bin_size = bin_size_local_bp)
+    gr <- GRanges(seqnames = binned$seqnames, ranges = IRanges(start = binned$start, end = binned$end))
+    tr <- DataTrack(
+      range = gr,
+      data = matrix(binned$signal, nrow = 1),
+      genome = "mm10",
+      chromosome = chr,
+      type = "polygon",
+      baseline = 0,
+      name = simplify_track_label(track_specs$track_name[k])
+    )
+    displayPars(tr) <- list(
+      ylim = c(0, ylim_top),
+      background.title = "white",
+      background.panel = "white",
+      col.axis = "black",
+      col.title = "black",
+      cex.axis = 0.75,
+      cex.title = ifelse(compact, 0.62, 0.72),
+      showAxis = TRUE,
+      lwd = 1.0,
+      col = this_color,
+      fill = this_color,
+      col.mountain = this_color,
+      fill.mountain = c(this_color, this_color),
+      lty = 1
+    )
+    data_tracks[[length(data_tracks) + 1]] <- tr
+  }
+
+  hl <- HighlightTrack(
+    trackList = c(list(gene_track, peak_track), data_tracks),
+    start = start(peak_gr),
+    end = end(peak_gr),
+    chromosome = chr,
+    fill = peak_highlight_fill,
+    col = NA,
+    inBackground = TRUE
+  )
+
+  if (compact) {
+    track_sizes <- c(0.18, 0.12, rep(0.42, length(data_tracks)))
+    plot_height <- max(430, 110 + 62 * length(data_tracks))
+  } else {
+    track_sizes <- c(0.12, 0.07, rep(0.72, length(data_tracks)))
+    plot_height <- max(500, 95 + 82 * length(data_tracks))
+  }
+
+  plot_gviz_core <- function() {
+    plotTracks(
+      hl,
+      from = from_bp,
+      to = to_bp,
+      sizes = track_sizes,
+      background.panel = "white",
+      background.title = "white",
+      col.axis = "black",
+      cex.title = ifelse(compact, 0.58, 0.62),
+      main = panel_label
+    )
+  }
+
+  if (!is.null(out_png)) {
+    local({
+      png(out_png, width = png_width_px, height = plot_height, res = 220)
+      on.exit(try(grDevices::dev.off(), silent = TRUE), add = TRUE)
+      plot_gviz_core()
+    })
+  }
+  if (!is.null(out_svg)) {
+    local({
+      svglite::svglite(out_svg, width = svg_width_in, height = plot_height / 220)
+      on.exit(try(grDevices::dev.off(), silent = TRUE), add = TRUE)
+      plot_gviz_core()
+    })
+    fix_svg_for_illustrator(out_svg)
+  }
+}
+
+safe_render_locus_gviz <- function(..., retry_png_scale = 1.25, retry_svg_scale = 1.25) {
+  args <- list(...)
+  tryCatch(
+    do.call(render_locus_gviz, args),
+    error = function(e) {
+      message("Fallback rendering: ", conditionMessage(e))
+      retry_args <- args
+      if (!is.null(retry_args$png_width_px)) retry_args$png_width_px <- ceiling(retry_args$png_width_px * retry_png_scale)
+      if (!is.null(retry_args$svg_width_in)) retry_args$svg_width_in <- retry_args$svg_width_in * retry_svg_scale
+      do.call(render_locus_gviz, retry_args)
+    }
+  )
+}
+
+assemble_montage <- function(img_paths, title_text, subtitle_text, ncol = 2) {
+  if (length(img_paths) == 0) stop("No image paths were supplied to assemble_montage().")
+  plot_obj <- patchwork::wrap_plots(lapply(img_paths, make_image_plot), ncol = ncol)
+  if (!nzchar(title_text) && !nzchar(subtitle_text)) return(plot_obj)
+  plot_obj + plot_annotation(title = title_text, subtitle = subtitle_text)
+}
+
+parse_svg_dims <- function(svg_path) {
+  doc <- xml2::read_xml(svg_path)
+  root <- xml2::xml_root(doc)
+  vb <- xml2::xml_attr(root, "viewBox")
+  if (!is.na(vb) && nzchar(vb)) {
+    nums <- as.numeric(strsplit(vb, "[ ,]+")[[1]])
+    return(list(width = nums[3], height = nums[4]))
+  }
+  width_raw <- xml2::xml_attr(root, "width")
+  height_raw <- xml2::xml_attr(root, "height")
+  width_attr <- gsub("[^0-9.]", "", ifelse(is.na(width_raw), "", width_raw))
+  height_attr <- gsub("[^0-9.]", "", ifelse(is.na(height_raw), "", height_raw))
+  list(width = ifelse(nzchar(width_attr), as.numeric(width_attr), 1000), height = ifelse(nzchar(height_attr), as.numeric(height_attr), 800))
+}
+
+prefix_svg_ids <- function(svg_text, prefix) {
+  svg_text <- gsub('id="([^"]+)"', paste0('id="', prefix, '\\1"'), svg_text, perl = TRUE)
+  svg_text <- gsub('url\\(#([^)]+)\\)', paste0('url(#', prefix, '\\1)'), svg_text, perl = TRUE)
+  svg_text <- gsub('href="#([^"]+)"', paste0('href="#', prefix, '\\1"'), svg_text, perl = TRUE)
+  svg_text <- gsub('xlink:href="#([^"]+)"', paste0('xlink:href="#', prefix, '\\1"'), svg_text, perl = TRUE)
+  svg_text
+}
+
+compose_svg_grid <- function(svg_paths, title_text, subtitle_text, ncol, out_svg) {
+  if (length(svg_paths) == 0) stop("No SVG paths were supplied to compose_svg_grid().")
+  svg_paths <- normalizePath(svg_paths, winslash = "/", mustWork = TRUE)
+  dims <- parse_svg_dims(svg_paths[1])
+  panel_width <- dims$width
+  panel_height <- dims$height
+  nrow_grid <- ceiling(length(svg_paths) / ncol)
+  pad_x <- 18
+  pad_y <- 18
+  title_h <- if (nzchar(title_text)) 52 else 0
+  subtitle_h <- if (nzchar(subtitle_text)) 34 else 0
+  total_width <- ncol * panel_width + (ncol + 1) * pad_x
+  total_height <- title_h + subtitle_h + nrow_grid * panel_height + (nrow_grid + 1) * pad_y
+
+  root <- xml2::read_xml(sprintf('<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="%s" height="%s" viewBox="0 0 %s %s"></svg>', total_width, total_height, total_width, total_height))
+  xml2::xml_add_child(root, "rect", x = 0, y = 0, width = total_width, height = total_height, fill = "white")
+  if (nzchar(title_text)) xml2::xml_add_child(root, "text", title_text, x = pad_x, y = 30, `font-size` = 22, `font-family` = "Helvetica", `font-weight` = "600", fill = "black")
+  if (nzchar(subtitle_text)) xml2::xml_add_child(root, "text", subtitle_text, x = pad_x, y = 56, `font-size` = 11, `font-family` = "Helvetica", fill = "black")
+
+  for (i in seq_along(svg_paths)) {
+    row_idx <- (i - 1) %/% ncol
+    col_idx <- (i - 1) %% ncol
+    x_pos <- pad_x + col_idx * panel_width
+    y_pos <- title_h + subtitle_h + pad_y + row_idx * (panel_height + pad_y)
+    svg_text <- prefix_svg_ids(readr::read_file(svg_paths[i]), paste0("panel", i, "_"))
+    panel_doc <- xml2::read_xml(svg_text)
+    panel_root <- xml2::xml_root(panel_doc)
+    nested <- xml2::xml_add_child(root, "g", id = paste0("panel_group_", i), transform = paste0("translate(", x_pos, ",", y_pos, ")"))
+    for (child in xml2::xml_children(panel_root)) xml2::xml_add_child(nested, child, .copy = TRUE)
+  }
+
+  writeLines(as.character(root), con = out_svg)
+  fix_svg_for_illustrator(out_svg)
+  invisible(out_svg)
+}
+```
+
+## 4. Load Peak Sets and Trajectory Samples
+
+```{r load}
+marker_tbl_all <- read.delim(MARKER_FILE, sep = "\t", stringsAsFactors = FALSE)
+all_marker_gr <- Signac::StringToGRanges(marker_tbl_all$region, sep = c("-", "-"))
+
+sample_annotation <- readr::read_csv(file.path(TABLES_DIR, "sample_annotation.csv"), show_col_types = FALSE)
+psm_sample_annotation <- readr::read_csv(file.path(TABLES_DIR, "psm_sample_annotation.csv"), show_col_types = FALSE)
+ec_core_peak_tbl <- readr::read_csv(file.path(TABLES_DIR, "ec_core_c3_peak_regions.csv"), show_col_types = FALSE)
+mesoderm_core_peak_tbl <- readr::read_csv(file.path(TABLES_DIR, "mesoderm_core_c3_peak_regions.csv"), show_col_types = FALSE)
+
+epiblast_meta <- tibble(
+  sample_id = "Sendra_C3",
+  file_name = "Sendra_C3.bw",
+  track_name = "E6.5 Epiblast_C3",
+  bw_path = file.path(DATA_DIR, "Epiblast", "Sendra_C3.bw")
+)
+stopifnot(file.exists(epiblast_meta$bw_path[1]))
+
+cm_tbl <- sample_annotation %>%
+  filter(lineage == "Cardiomyocyte", trajectory_stage %in% c("Day 0", "Day 3", "Day 6")) %>%
+  mutate(track_name = paste("CM", trajectory_stage)) %>%
+  transmute(track_name, sample_id = file_name, bw_path)
+
+ec_tbl <- sample_annotation %>%
+  filter(lineage == "Endothelial", trajectory_stage %in% c("ES", "HE1", "HE2")) %>%
+  mutate(track_name = paste("Endothelial", trajectory_stage)) %>%
+  transmute(track_name, sample_id = file_name, bw_path)
+
+endoderm_tbl <- sample_annotation %>%
+  filter(lineage == "Endoderm", trajectory_stage %in% c("EpiSC", "Definitive Endoderm")) %>%
+  mutate(track_name = paste("Endoderm", trajectory_stage)) %>%
+  transmute(track_name, sample_id = file_name, bw_path)
+
+psm_tbl <- psm_sample_annotation %>%
+  filter(branch == "WT", trajectory_stage %in% c("EpiSC", "24 h", "48 h")) %>%
+  mutate(track_name = paste("PSM WT", trajectory_stage)) %>%
+  transmute(track_name, sample_id = file_name, bw_path)
+
+trajectory_samples <- bind_rows(cm_tbl, ec_tbl, endoderm_tbl, psm_tbl)
+track_order <- c(
+  "E6.5 Epiblast_C3",
+  "CM Day 0", "CM Day 3", "CM Day 6",
+  "Endothelial ES", "Endothelial HE1", "Endothelial HE2",
+  "Endoderm EpiSC", "Endoderm Definitive Endoderm",
+  "PSM WT EpiSC", "PSM WT 24 h", "PSM WT 48 h"
+)
+
+track_summary <- bind_rows(
+  epiblast_meta %>% transmute(track_name, n = 1L, sample_ids = sample_id),
+  trajectory_samples %>% group_by(track_name) %>% summarise(n = n(), sample_ids = paste(sample_id, collapse = "; "), .groups = "drop")
+) %>%
+  mutate(track_name = factor(track_name, levels = track_order)) %>%
+  arrange(track_name)
+
+readr::write_csv(track_summary, file.path(OUT_TABLES, "trajectory_browser_track_summary.csv"))
+knitr::kable(track_summary, caption = "Track groups used for the browser covplots")
+```
+
+## 5. Direct BigWig-Derived Normalization
+
+```{r normalization, message=FALSE, warning=FALSE}
+all_selected_samples <- trajectory_samples %>% distinct(sample_id, .keep_all = TRUE)
+size_factor_cache <- file.path(OUT_OBJECTS, "browser_size_factor_cache.rds")
+
+if (file.exists(size_factor_cache)) {
+  size_factor_tbl <- readRDS(size_factor_cache)
+} else {
+  sample_signal_rows <- list()
+  for (i in seq_len(nrow(all_selected_samples))) {
+    sid <- all_selected_samples$sample_id[i]
+    bw <- all_selected_samples$bw_path[i]
+    sample_signal_rows[[sid]] <- bw_mean_over_ranges(bw, all_marker_gr)
+  }
+  epiblast_all_marker <- bw_mean_over_ranges(epiblast_meta$bw_path[1], all_marker_gr)
+  norm_mat <- do.call(rbind, c(sample_signal_rows, list(Sendra_C3 = epiblast_all_marker)))
+  rownames(norm_mat) <- c(all_selected_samples$sample_id, "Sendra_C3")
+  colnames(norm_mat) <- marker_tbl_all$region
+  size_factor <- compute_size_factors(norm_mat)
+  size_factor_tbl <- tibble(sample_id = names(size_factor), size_factor = unname(size_factor))
+  saveRDS(size_factor_tbl, size_factor_cache)
+}
+
+readr::write_csv(size_factor_tbl, file.path(OUT_TABLES, "bigwig_direct_size_factors_trajectory_browser.csv"))
+```
+
+## 6. Build Track Specs
+
+```{r track-specs}
+make_track_specs <- function(trajectory_samples, epiblast_meta, size_factor_tbl, track_order, track_color_map) {
+  out <- list(
+    tibble(
+      track_name = "E6.5 Epiblast_C3",
+      track_color = unname(track_color_map["E6.5 Epiblast_C3"]),
+      bw_paths = list(epiblast_meta$bw_path),
+      sample_id = list(epiblast_meta$sample_id),
+      size_factor = list(size_factor_tbl$size_factor[match(epiblast_meta$sample_id, size_factor_tbl$sample_id)]),
+      aggregate_mode = "mean"
+    )
+  )
+
+  for (grp in track_order[track_order != "E6.5 Epiblast_C3"]) {
+    samp <- trajectory_samples %>% filter(track_name == grp)
+    if (nrow(samp) == 0) next
+    out[[length(out) + 1]] <- tibble(
+      track_name = grp,
+      track_color = unname(track_color_map[grp]),
+      bw_paths = list(samp$bw_path),
+      sample_id = list(samp$sample_id),
+      size_factor = list(size_factor_tbl$size_factor[match(samp$sample_id, size_factor_tbl$sample_id)]),
+      aggregate_mode = "mean"
+    )
+  }
+  bind_rows(out)
+}
+
+track_specs <- make_track_specs(trajectory_samples, epiblast_meta, size_factor_tbl, track_order, trajectory_track_colors)
+```
+
+## 7. Peak Definitions Used in These Panels
+
+```{r peak-tables}
+ec_display_tbl <- ec_core_peak_tbl %>%
+  transmute(region_label, linked_gene_label, region, notes)
+mes_display_tbl <- mesoderm_core_peak_tbl %>%
+  transmute(region_label, linked_gene_label, region, notes)
+
+readr::write_csv(ec_display_tbl, file.path(OUT_TABLES, "ec_browser_peak_table.csv"))
+readr::write_csv(mes_display_tbl, file.path(OUT_TABLES, "mesoderm_browser_peak_table.csv"))
+
+knitr::kable(ec_display_tbl, caption = "EC-related C3 peak regions rendered in this notebook")
+knitr::kable(mes_display_tbl, caption = "Mesoderm-related C3 peak regions rendered in this notebook")
+```
+
+## 8. Render EC-Related C3 Peak Panels
+
+```{r render-family-helper, include=FALSE}
+render_peak_family <- function(peak_tbl, family_slug, family_title) {
+  family_dir <- file.path(OUT_LOCI, family_slug)
+  if (!dir.exists(family_dir)) dir.create(family_dir, recursive = TRUE)
+
+  slugify <- function(x) gsub("[^A-Za-z0-9]+", "_", x)
+
+  manifest <- peak_tbl %>%
+    mutate(
+      panel_id = sprintf("%02d", row_number()),
+      png = file.path(family_dir, paste0(panel_id, "_", slugify(region_label), ".png")),
+      svg = file.path(family_dir, paste0(panel_id, "_", slugify(region_label), ".svg"))
+    )
+
+  for (i in seq_len(nrow(manifest))) {
+    row <- manifest[i, ]
+    peak_rows <- tibble(
+      region = row$region,
+      region_label = row$region_label,
+      primary_gene = row$region_label
+    )
+    safe_render_locus_gviz(
+      peak_rows = peak_rows,
+      track_specs = track_specs,
+      scaling_mode = "absolute_normalized",
+      out_png = row$png,
+      out_svg = row$svg,
+      compact = TRUE,
+      fixed_window_bp = fixed_window_bp,
+      bin_size_local_bp = bin_size_bp,
+      smoothing_window_bp = smoothing_window_bp,
+      png_width_px = panel_png_width_px,
+      svg_width_in = panel_svg_width_in,
+      panel_label = row$region_label
+    )
+  }
+
+  readr::write_csv(manifest, file.path(OUT_TABLES, paste0(family_slug, "_browser_manifest.csv")))
+
+  page_tbl <- manifest %>% mutate(page = ceiling(row_number() / montage_page_size))
+  page_paths <- c()
+  for (pg in sort(unique(page_tbl$page))) {
+    sub <- page_tbl %>% filter(page == pg)
+    png_paths <- sub$png
+    svg_paths <- sub$svg
+    out_png <- file.path(OUT_FIGS, paste0(family_slug, "_browser_page_", sprintf("%02d", pg), ".png"))
+    out_svg <- file.path(OUT_FIGS, paste0(family_slug, "_browser_page_", sprintf("%02d", pg), ".svg"))
+
+    montage <- assemble_montage(
+      img_paths = png_paths,
+      title_text = paste0(family_title, " | page ", sprintf("%02d", pg), " of ", sprintf("%02d", max(page_tbl$page))),
+      subtitle_text = "Same browser style, gene models, wide locus window, and direct bigWig size-factor normalization as the selected-study montage notebook",
+      ncol = montage_ncol
+    )
+    ggsave(out_png, montage, width = 10.5, height = 13, dpi = 300)
+    compose_svg_grid(
+      svg_paths,
+      title_text = paste0(family_title, " | page ", sprintf("%02d", pg), " of ", sprintf("%02d", max(page_tbl$page))),
+      subtitle_text = "Same browser style, gene models, wide locus window, and direct bigWig size-factor normalization as the selected-study montage notebook",
+      ncol = montage_ncol,
+      out_svg = out_svg
+    )
+    page_paths <- c(page_paths, out_png)
+  }
+
+  page_paths
+}
+```
+
+```{r ec-panels, message=FALSE, warning=FALSE}
+ec_pages <- render_peak_family(ec_core_peak_tbl, "ec_related_c3", "EC-related C3 marker peaks")
+knitr::include_graphics(ec_pages)
+```
+
+## 9. Render Mesoderm-Related C3 Peak Panels
+
+```{r mes-panels, message=FALSE, warning=FALSE}
+mes_pages <- render_peak_family(mesoderm_core_peak_tbl, "mesoderm_related_c3", "Mesoderm-related C3 marker peaks")
+knitr::include_graphics(mes_pages)
+```
+
+## 10. Session Info
+
+```{r session-info}
+sessionInfo()
+```
